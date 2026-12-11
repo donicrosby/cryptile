@@ -76,6 +76,13 @@ fn minimal_key(key: &str) -> bool {
     MINIMAL_WINDOWS_KEYS.contains(&key)
 }
 
+/// True when a raw key survives the minimal set. A key that is not valid
+/// UTF-8 cannot name one of the ASCII minimal keys, so it is dropped there
+/// (and passes untouched in the default mode).
+fn minimal_key_os(key: &OsStr) -> bool {
+    key.to_str().is_some_and(minimal_key)
+}
+
 /// Everything `main` hands over after clap parsed the command line.
 pub struct Options {
     pub env_files: Vec<PathBuf>,
@@ -158,11 +165,13 @@ struct MalformedReference {
     error: ParseRefError,
 }
 
-/// The inherited view used for both merge precedence and interpolation: the
-/// full environment, or the minimal set under `--no-inherit-env`. Under
+/// The inherited view used for env-file interpolation and merge precedence:
+/// the full environment, or the minimal set under `--no-inherit-env`. Under
 /// `--allow-passphrase-interpolation` with `--no-inherit-env` the named
 /// variable joins the view so the substitution is not silently empty.
-/// Non-UTF-8 pairs take no part (env-file keys are ASCII by grammar).
+/// Non-UTF-8 pairs take no part here; they cannot be interpolated (env-file
+/// names are ASCII) and the child environment gets them from
+/// [`inherited_pairs`] instead.
 fn inherited_view(
     no_inherit: bool,
     allow_passphrase_interpolation: bool,
@@ -188,6 +197,16 @@ fn inherited_view(
     view
 }
 
+/// The inherited half of the child environment: every process-environment
+/// pair, or the minimal set under `--no-inherit-env`, kept as raw
+/// `OsString`s so a pair that is not valid UTF-8 arrives byte for byte. The
+/// passphrase strip runs later, on the merged map, by name.
+fn inherited_pairs(no_inherit: bool) -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| !no_inherit || minimal_key_os(key))
+        .collect()
+}
+
 /// Read the env files in command-line order. Each file interpolates against
 /// the inherited view overlaid onto the variables defined so far (inherited
 /// wins over earlier files, later files win among themselves).
@@ -206,17 +225,17 @@ fn load_env_files(
     Ok(accumulated)
 }
 
-/// Apply precedence: file variables first, then the inherited view on top.
+/// Apply precedence: file variables first, then the inherited pairs on top.
 fn merged_environment(
     files: &BTreeMap<String, String>,
-    inherited: &BTreeMap<String, String>,
+    inherited: &[(OsString, OsString)],
 ) -> MergedEnv {
     let mut merged = MergedEnv::default();
     for (key, value) in files {
         merged.insert_text(key.clone(), value.clone());
     }
     for (key, value) in inherited {
-        merged.insert_inherited(OsString::from(key), OsString::from(value));
+        merged.insert_inherited(key.clone(), value.clone());
     }
     merged
 }
@@ -359,6 +378,7 @@ pub async fn run(state: &State, opts: Options) -> ExitCode {
         opts.allow_passphrase_interpolation,
         opts.passphrase_env.as_deref(),
     );
+    let inherited_pairs = inherited_pairs(opts.no_inherit_env);
 
     let mut file_count = 0usize;
     let mut accumulated: BTreeMap<String, String> = BTreeMap::new();
@@ -383,7 +403,7 @@ pub async fn run(state: &State, opts: Options) -> ExitCode {
         }
     }
 
-    let mut merged = merged_environment(&accumulated, &inherited);
+    let mut merged = merged_environment(&accumulated, &inherited_pairs);
     let references = match classify(&merged) {
         Ok(references) => references,
         Err(malformed) => {

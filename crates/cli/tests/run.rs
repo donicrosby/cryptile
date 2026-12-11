@@ -141,6 +141,95 @@ fn run_file_set_passphrase_var_stripped() {
         .stdout("unset|yes");
 }
 
+#[cfg(unix)]
+#[test]
+fn run_non_utf8_inherited_var_passes_through() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let weird_value = std::ffi::OsString::from_vec(vec![0xff, 0xfe, b'a', b'b', b'c']);
+
+    // A non-UTF-8 value under an ASCII key reaches the child byte for byte.
+    let value_out = tmp.path().join("value.bin");
+    run_in(tmp.path())
+        .env("WEIRD_UTF8_VAR", &weird_value)
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "printf '%s' \"$WEIRD_UTF8_VAR\" > '{}'",
+                value_out.display()
+            ),
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(&value_out).unwrap(),
+        vec![0xff, 0xfe, b'a', b'b', b'c'],
+        "a non-UTF-8 value passes through byte for byte"
+    );
+
+    // A minimal-set key keeps its non-UTF-8 value in minimal mode too.
+    let minimal_out = tmp.path().join("minimal.bin");
+    run_in(tmp.path())
+        .env("TZ", &weird_value)
+        .arg("run")
+        .arg("--no-inherit-env")
+        .args([
+            "--",
+            "sh",
+            "-c",
+            &format!("printf '%s' \"$TZ\" > '{}'", minimal_out.display()),
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(&minimal_out).unwrap(),
+        vec![0xff, 0xfe, b'a', b'b', b'c'],
+        "a minimal-set key keeps its non-UTF-8 value"
+    );
+
+    // A non-UTF-8 key reaches the child with its bytes intact.
+    let mut weird_key = b"WEIRD_UTF8_KEY_".to_vec();
+    weird_key.extend([0xff, 0xfe]);
+    let weird_key = std::ffi::OsString::from_vec(weird_key);
+    let assert = run_in(tmp.path())
+        .env(&weird_key, "kept")
+        .args(["run", "--", "/usr/bin/env"])
+        .assert()
+        .success();
+    let stdout = &assert.get_output().stdout;
+    let needle = [
+        b"WEIRD_UTF8_KEY_".as_slice(),
+        &[0xff, 0xfe],
+        b"=kept\n".as_slice(),
+    ]
+    .concat();
+    assert!(
+        stdout.windows(needle.len()).any(|window| window == needle),
+        "a non-UTF-8 key reaches the child byte for byte"
+    );
+
+    // The passphrase strip still removes the named variable when its value is
+    // not valid UTF-8.
+    let assert = run_in(tmp.path())
+        .env(PASS_VAR, &weird_value)
+        .arg("run")
+        .arg("--passphrase-env")
+        .arg(PASS_VAR)
+        .args(["--", "/usr/bin/env"])
+        .assert()
+        .success();
+    let stdout = &assert.get_output().stdout;
+    let needle = [PASS_VAR.as_bytes(), b"="].concat();
+    assert!(
+        !stdout.windows(needle.len()).any(|window| window == needle),
+        "a non-UTF-8-valued passphrase variable was not stripped"
+    );
+}
+
 // --- shape: argv and usage errors -----------------------------------------
 
 #[test]
