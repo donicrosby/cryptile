@@ -406,7 +406,7 @@ For each key the child environment SHALL take the inherited shell value when the
 - **AND** proved by run_inherited_reference_resolved
 
 #### Scenario: inherited non-UTF-8 variable passed through
-- **WHEN** the inherited environment holds a variable whose value is not valid UTF-8
+- **WHEN** the inherited environment holds a variable whose key or value is not valid UTF-8
 - **THEN** the child receives it byte for byte, in both inherit modes when its key is in the minimal set
 - **AND** proved by run_non_utf8_inherited_var_passes_through
 
