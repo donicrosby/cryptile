@@ -7,6 +7,8 @@
 //! passphrase-sealed in the keyring; tokens rotate silently on 401 (4.5).
 
 mod agent;
+#[cfg(test)]
+mod envfile;
 mod ops;
 mod registry;
 mod state;
