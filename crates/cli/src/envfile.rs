@@ -28,6 +28,7 @@ enum Reason {
     InvalidName,
     MissingEquals,
     UnterminatedQuote { quote: char },
+    PassphraseInterpolation,
 }
 
 /// A refused env file: origin path, line (where the rule has one), key (where
@@ -103,6 +104,15 @@ impl EnvFileError {
             reason: Reason::UnterminatedQuote { quote },
         }
     }
+
+    fn passphrase_interpolation(path: &Path, line: usize, key: &str) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            line: Some(line),
+            key: Some(key.to_string()),
+            reason: Reason::PassphraseInterpolation,
+        }
+    }
 }
 
 impl fmt::Display for EnvFileError {
@@ -120,6 +130,9 @@ impl fmt::Display for EnvFileError {
             Reason::InvalidName => write!(f, "invalid variable name")?,
             Reason::MissingEquals => write!(f, "expected '=' after the variable name")?,
             Reason::UnterminatedQuote { quote } => write!(f, "unterminated {quote} quote")?,
+            Reason::PassphraseInterpolation => {
+                write!(f, "value interpolates the passphrase variable")?
+            }
         }
         if let Some(key) = &self.key {
             write!(f, " (variable {key})")?;
@@ -128,7 +141,16 @@ impl fmt::Display for EnvFileError {
     }
 }
 
-impl std::error::Error for EnvFileError {}
+impl std::error::Error for EnvFileError {
+    /// Read failures expose the underlying I/O error so a caller can tell
+    /// an absent auto-discovered file (`NotFound`) from a real failure.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.reason {
+            Reason::Read(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Read `path` through the cap and parse it. The read never seeks, so every
 /// file type — FIFO, device, process substitution, directory — is bounded by
@@ -239,8 +261,8 @@ fn is_name_continue(c: char) -> bool {
 pub fn parse_bytes(
     bytes: &[u8],
     origin: &Path,
-    _base: &BTreeMap<String, String>,
-    _excluded: Option<&str>,
+    base: &BTreeMap<String, String>,
+    excluded: Option<&str>,
 ) -> Result<BTreeMap<String, String>, EnvFileError> {
     let text = std::str::from_utf8(bytes).map_err(|_| EnvFileError::invalid_utf8(origin))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -289,17 +311,49 @@ pub fn parse_bytes(
         }
         cur.bump();
         let preceded_by_ws = cur.skip_hspace();
-        let ctx = ValueCtx { origin, key };
+        let ctx = ValueCtx {
+            origin,
+            key,
+            base,
+            vars: &vars,
+            excluded,
+        };
         let value = parse_value(&mut cur, &ctx, preceded_by_ws)?;
         vars.insert(key.to_string(), value);
     }
     Ok(vars)
 }
 
-/// Per-statement context needed to build diagnostics.
+/// Per-statement context: diagnostics plus the interpolation lookup view
+/// (inherited environment first, then file variables defined so far).
 struct ValueCtx<'a> {
     origin: &'a Path,
     key: &'a str,
+    base: &'a BTreeMap<String, String>,
+    vars: &'a BTreeMap<String, String>,
+    excluded: Option<&'a str>,
+}
+
+impl ValueCtx<'_> {
+    /// Resolve an interpolation name. The variable named by `--passphrase-env`
+    /// is absent from every lookup source and refuses interpolation outright;
+    /// an undefined name is the empty string.
+    fn lookup(&self, name: &str, line: usize) -> Result<String, EnvFileError> {
+        if self.excluded == Some(name) {
+            return Err(EnvFileError::passphrase_interpolation(
+                self.origin,
+                line,
+                self.key,
+            ));
+        }
+        if let Some(value) = self.base.get(name) {
+            return Ok(value.clone());
+        }
+        if let Some(value) = self.vars.get(name) {
+            return Ok(value.clone());
+        }
+        Ok(String::new())
+    }
 }
 
 /// Scan one value as a concatenation of unquoted, double-quoted and
@@ -312,6 +366,7 @@ fn parse_value(
 ) -> Result<String, EnvFileError> {
     let mut out = String::new();
     let mut last_unquoted = false;
+    let mut unquoted_tail_start = 0;
     let mut preceded = preceded_by_ws;
     loop {
         match cur.peek() {
@@ -331,13 +386,18 @@ fn parse_value(
                 last_unquoted = false;
             }
             Some(_) => {
-                scan_unquoted(cur, &mut out, &mut preceded);
+                unquoted_tail_start = out.len();
+                scan_unquoted(cur, ctx, &mut out, &mut preceded)?;
                 last_unquoted = true;
             }
         }
     }
     if last_unquoted {
-        out.truncate(out.trim_end_matches([' ', '\t']).len());
+        // Trim only the trailing whitespace the final unquoted run contributed,
+        // so whitespace inside a preceding quoted segment survives.
+        let tail = &out[unquoted_tail_start..];
+        let kept = tail.trim_end_matches([' ', '\t']).len();
+        out.truncate(unquoted_tail_start + kept);
     }
     Ok(out)
 }
@@ -345,13 +405,18 @@ fn parse_value(
 /// An unquoted run: ends at end of line, at the next quote character, or at
 /// an inline comment (`#` preceded by whitespace); internal whitespace is
 /// kept.
-fn scan_unquoted(cur: &mut Cursor<'_>, out: &mut String, preceded: &mut bool) {
+fn scan_unquoted(
+    cur: &mut Cursor<'_>,
+    ctx: &ValueCtx<'_>,
+    out: &mut String,
+    preceded: &mut bool,
+) -> Result<(), EnvFileError> {
     loop {
         match cur.peek() {
-            None | Some('\n') | Some('"') | Some('\'') => return,
+            None | Some('\n') | Some('"') | Some('\'') => return Ok(()),
             Some('#') if *preceded => {
                 cur.skip_to_eol();
-                return;
+                return Ok(());
             }
             Some('\\') => {
                 cur.bump();
@@ -359,6 +424,10 @@ fn scan_unquoted(cur: &mut Cursor<'_>, out: &mut String, preceded: &mut bool) {
                     None | Some('\n') => out.push('\\'),
                     Some(_) => out.push(scan_escape(cur)),
                 }
+                *preceded = false;
+            }
+            Some('$') => {
+                interpolate(cur, ctx, out)?;
                 *preceded = false;
             }
             Some(c) => {
@@ -393,12 +462,52 @@ fn scan_double_quoted(
                 cur.bump();
                 out.push(scan_escape(cur));
             }
+            Some('$') => interpolate(cur, ctx, out)?,
             Some(c) => {
                 cur.bump();
                 out.push(c);
             }
         }
     }
+}
+
+/// Interpolate one `$` occurrence in unquoted or double-quoted text:
+/// `$NAME` and `${NAME}` substitute the raw value; `${` that is not followed
+/// by a name and `}` stays literal; a `$` without a name start stays literal.
+fn interpolate(
+    cur: &mut Cursor<'_>,
+    ctx: &ValueCtx<'_>,
+    out: &mut String,
+) -> Result<(), EnvFileError> {
+    let line = cur.line;
+    cur.bump(); // '$'
+    if cur.peek() == Some('{') {
+        let brace_pos = cur.pos;
+        let brace_line = cur.line;
+        cur.bump(); // '{'
+        if matches!(cur.peek(), Some(c) if is_name_start(c)) {
+            let name = cur.take_name();
+            if cur.peek() == Some('}') {
+                cur.bump();
+                out.push_str(&ctx.lookup(name, line)?);
+                return Ok(());
+            }
+        }
+        // Not `${NAME}`: rewind to just after the `$` and emit the brace
+        // literally, so the rest of the text is scanned as ordinary content.
+        cur.pos = brace_pos;
+        cur.line = brace_line;
+        cur.bump(); // '{'
+        out.push_str("${");
+        return Ok(());
+    }
+    if matches!(cur.peek(), Some(c) if is_name_start(c)) {
+        let name = cur.take_name();
+        out.push_str(&ctx.lookup(name, line)?);
+        return Ok(());
+    }
+    out.push('$');
+    Ok(())
 }
 
 /// Consume the character after a backslash and return what it contributes.
@@ -467,6 +576,14 @@ mod tests {
 
     fn parse(text: &str) -> Result<BTreeMap<String, String>, EnvFileError> {
         parse_bytes(text.as_bytes(), Path::new("<test>"), &BTreeMap::new(), None)
+    }
+
+    fn parse_with(
+        text: &str,
+        base: &[(&str, &str)],
+        excluded: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, EnvFileError> {
+        parse_bytes(text.as_bytes(), Path::new("<test>"), &map(base), excluded)
     }
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -547,6 +664,18 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("line 2"), "names the line: {msg}");
         assert!(msg.contains("NUL"), "names the rule: {msg}");
+    }
+
+    #[test]
+    fn read_errors_expose_the_io_error() {
+        use std::error::Error as _;
+        let err = load(Path::new("."), &BTreeMap::new(), None)
+            .expect_err("a directory cannot be read as a file");
+        let source = err.source().expect("a read failure carries the I/O error");
+        let io = source
+            .downcast_ref::<std::io::Error>()
+            .expect("the source is the I/O error");
+        assert_ne!(io.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -637,8 +766,9 @@ mod tests {
     #[test]
     fn preserves_quoted_whitespace() {
         assert_eq!(
-            parse("A=\"  padded  \"\nB='  padded  '\n").expect("quoted whitespace is kept"),
-            map(&[("A", "  padded  "), ("B", "  padded  ")])
+            parse("A=\"  padded  \"\nB='  padded  '\nC=\"kept  \"   \n")
+                .expect("quoted whitespace is kept"),
+            map(&[("A", "  padded  "), ("B", "  padded  "), ("C", "kept  ")])
         );
     }
 
@@ -730,5 +860,169 @@ mod tests {
             parse("A=\"\\n\\r\\t\\\\\\$\\\"\\'\\q\"\n").expect("double-quoted escapes"),
             map(&[("A", "\n\r\t\\$\"'q")])
         );
+    }
+
+    #[test]
+    fn interpolates_dollar_name() {
+        assert_eq!(
+            parse_with("A=$NAME\nB=\"hi $NAME\"\n", &[("NAME", "world")], None)
+                .expect("$NAME interpolates"),
+            map(&[("A", "world"), ("B", "hi world")])
+        );
+    }
+
+    #[test]
+    fn interpolates_braced_name() {
+        assert_eq!(
+            parse_with("A=${NAME}\nB=pre${NAME}post\n", &[("NAME", "x")], None)
+                .expect("${NAME} interpolates"),
+            map(&[("A", "x"), ("B", "prexpost")])
+        );
+    }
+
+    #[test]
+    fn interpolation_sees_shell_first() {
+        assert_eq!(
+            parse_with("SHARED=file\nA=$SHARED\n", &[("SHARED", "shell")], None)
+                .expect("the inherited value wins"),
+            map(&[("SHARED", "file"), ("A", "shell")])
+        );
+    }
+
+    #[test]
+    fn interpolation_sees_earlier_file_vars() {
+        assert_eq!(
+            parse("B=two\nA=$B\n").expect("earlier file variables are visible"),
+            map(&[("B", "two"), ("A", "two")])
+        );
+    }
+
+    #[test]
+    fn undefined_name_is_empty() {
+        assert_eq!(
+            parse("A=pre${MISSING}post\nB=$MISSING\n").expect("an undefined name is empty"),
+            map(&[("A", "prepost"), ("B", "")])
+        );
+    }
+
+    #[test]
+    fn forward_reference_is_empty() {
+        assert_eq!(
+            parse("A=$LATER\nLATER=x\n").expect("a later definition is not visible"),
+            map(&[("A", ""), ("LATER", "x")])
+        );
+    }
+
+    #[test]
+    fn dollar_without_name_is_literal() {
+        assert_eq!(
+            parse("A=$1$-x$\n").expect("a '$' without a name start stays literal"),
+            map(&[("A", "$1$-x$")])
+        );
+    }
+
+    #[test]
+    fn unterminated_brace_is_literal() {
+        assert_eq!(
+            parse_with("A=${NAME\n", &[("NAME", "x")], None)
+                .expect("an unterminated brace stays literal"),
+            map(&[("A", "${NAME")])
+        );
+    }
+
+    #[test]
+    fn escaped_dollar_is_literal() {
+        assert_eq!(
+            parse_with("A=\\$NAME\n", &[("NAME", "world")], None)
+                .expect("an escaped '$' does not interpolate"),
+            map(&[("A", "$NAME")])
+        );
+    }
+
+    #[test]
+    fn no_interpolation_in_single_quotes() {
+        assert_eq!(
+            parse_with("A='$NAME ${NAME}'\n", &[("NAME", "world")], None)
+                .expect("single quotes do not interpolate"),
+            map(&[("A", "$NAME ${NAME}")])
+        );
+    }
+
+    #[test]
+    fn default_syntax_stays_literal() {
+        assert_eq!(
+            parse_with("A=${NAME:-fallback}\n", &[("NAME", "world")], None)
+                .expect("default-value syntax is not supported"),
+            map(&[("A", "${NAME:-fallback}")])
+        );
+    }
+
+    #[test]
+    fn interpolation_uses_raw_values() {
+        assert_eq!(
+            parse("REF=vw://coll/item#password\nA=$REF\n")
+                .expect("interpolation substitutes the raw text"),
+            map(&[
+                ("REF", "vw://coll/item#password"),
+                ("A", "vw://coll/item#password")
+            ])
+        );
+    }
+
+    #[test]
+    fn excluded_name_interpolation_is_error() {
+        let base = map(&[("SECRET_PASS", "hunter2")]);
+        for text in [
+            "A=$SECRET_PASS\n",
+            "A=${SECRET_PASS}\n",
+            "A=\"pre $SECRET_PASS\"\n",
+        ] {
+            let err = parse_bytes(
+                text.as_bytes(),
+                Path::new("<test>"),
+                &base,
+                Some("SECRET_PASS"),
+            )
+            .expect_err("interpolating the excluded variable is refused");
+            let msg = err.to_string();
+            assert!(msg.contains("<test>"), "names the origin: {msg}");
+            assert!(msg.contains("line 1"), "names the line: {msg}");
+            assert!(msg.contains("(variable A)"), "names the key: {msg}");
+            assert!(msg.contains("passphrase"), "names the rule: {msg}");
+            assert!(!msg.contains("hunter2"), "never the value: {msg}");
+            let debug = format!("{err:?}");
+            assert!(
+                debug.contains("<test>"),
+                "debug carries the origin: {debug}"
+            );
+            assert!(
+                debug.contains("line: Some(1)"),
+                "debug carries the line: {debug}"
+            );
+            assert!(debug.contains('A'), "debug carries the key: {debug}");
+            assert!(
+                !debug.contains("hunter2"),
+                "debug never carries the value: {debug}"
+            );
+        }
+        let err = parse_bytes(
+            b"SECRET_PASS=inline\nA=$SECRET_PASS\n",
+            Path::new("<test>"),
+            &BTreeMap::new(),
+            Some("SECRET_PASS"),
+        )
+        .expect_err("a file-defined excluded name is not interpolatable either");
+        assert!(err.to_string().contains("line 2"), "{err}");
+        let not_excluded = parse_bytes(
+            b"SECRET_PASS=inline\nA=$SECRET_PASS\n",
+            Path::new("<test>"),
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("None excludes nothing");
+        assert_eq!(not_excluded["A"], "inline");
+        let from_shell = parse_bytes(b"A=$SECRET_PASS\n", Path::new("<test>"), &base, None)
+            .expect("None excludes nothing");
+        assert_eq!(from_shell["A"], "hunter2");
     }
 }
