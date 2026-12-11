@@ -27,6 +27,7 @@ enum Reason {
     Nul,
     InvalidName,
     MissingEquals,
+    UnterminatedQuote { quote: char },
 }
 
 /// A refused env file: origin path, line (where the rule has one), key (where
@@ -93,6 +94,15 @@ impl EnvFileError {
             reason: Reason::InvalidName,
         }
     }
+
+    fn unterminated_quote(path: &Path, line: usize, key: &str, quote: char) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            line: Some(line),
+            key: Some(key.to_string()),
+            reason: Reason::UnterminatedQuote { quote },
+        }
+    }
 }
 
 impl fmt::Display for EnvFileError {
@@ -109,6 +119,7 @@ impl fmt::Display for EnvFileError {
             Reason::Nul => write!(f, "contains a NUL byte")?,
             Reason::InvalidName => write!(f, "invalid variable name")?,
             Reason::MissingEquals => write!(f, "expected '=' after the variable name")?,
+            Reason::UnterminatedQuote { quote } => write!(f, "unterminated {quote} quote")?,
         }
         if let Some(key) = &self.key {
             write!(f, " (variable {key})")?;
@@ -278,17 +289,29 @@ pub fn parse_bytes(
         }
         cur.bump();
         let preceded_by_ws = cur.skip_hspace();
-        let value = parse_value(&mut cur, preceded_by_ws);
+        let ctx = ValueCtx { origin, key };
+        let value = parse_value(&mut cur, &ctx, preceded_by_ws)?;
         vars.insert(key.to_string(), value);
     }
     Ok(vars)
 }
 
-/// Scan one value: raw text to end of line, stopping at an inline comment
-/// (`#` preceded by whitespace); trailing whitespace of the value is trimmed.
-/// Quotes, escapes and interpolation arrive with the later rules.
-fn parse_value(cur: &mut Cursor<'_>, preceded_by_ws: bool) -> String {
+/// Per-statement context needed to build diagnostics.
+struct ValueCtx<'a> {
+    origin: &'a Path,
+    key: &'a str,
+}
+
+/// Scan one value as a concatenation of unquoted, double-quoted and
+/// single-quoted segments. Trailing whitespace is trimmed only when the value
+/// ends in an unquoted segment, so quoted whitespace survives.
+fn parse_value(
+    cur: &mut Cursor<'_>,
+    ctx: &ValueCtx<'_>,
+    preceded_by_ws: bool,
+) -> Result<String, EnvFileError> {
     let mut out = String::new();
+    let mut last_unquoted = false;
     let mut preceded = preceded_by_ws;
     loop {
         match cur.peek() {
@@ -297,15 +320,100 @@ fn parse_value(cur: &mut Cursor<'_>, preceded_by_ws: bool) -> String {
                 cur.skip_to_eol();
                 break;
             }
-            Some(c) => {
-                cur.bump();
-                out.push(c);
-                preceded = c == ' ' || c == '\t';
+            Some('"') => {
+                scan_double_quoted(cur, ctx, &mut out)?;
+                preceded = false;
+                last_unquoted = false;
+            }
+            Some('\'') => {
+                scan_single_quoted(cur, ctx, &mut out)?;
+                preceded = false;
+                last_unquoted = false;
+            }
+            Some(_) => {
+                scan_unquoted(cur, &mut out, &mut preceded);
+                last_unquoted = true;
             }
         }
     }
-    out.truncate(out.trim_end_matches([' ', '\t']).len());
-    out
+    if last_unquoted {
+        out.truncate(out.trim_end_matches([' ', '\t']).len());
+    }
+    Ok(out)
+}
+
+/// An unquoted run: ends at end of line, at the next quote character, or at
+/// an inline comment (`#` preceded by whitespace); internal whitespace is
+/// kept.
+fn scan_unquoted(cur: &mut Cursor<'_>, out: &mut String, preceded: &mut bool) {
+    loop {
+        match cur.peek() {
+            None | Some('\n') | Some('"') | Some('\'') => return,
+            Some('#') if *preceded => {
+                cur.skip_to_eol();
+                return;
+            }
+            Some(c) => {
+                cur.bump();
+                out.push(c);
+                *preceded = c == ' ' || c == '\t';
+            }
+        }
+    }
+}
+
+/// A double-quoted segment: may span lines; the closing quote is required.
+fn scan_double_quoted(
+    cur: &mut Cursor<'_>,
+    ctx: &ValueCtx<'_>,
+    out: &mut String,
+) -> Result<(), EnvFileError> {
+    let open_line = cur.line;
+    cur.bump(); // opening quote
+    loop {
+        match cur.peek() {
+            None => {
+                return Err(EnvFileError::unterminated_quote(
+                    ctx.origin, open_line, ctx.key, '"',
+                ))
+            }
+            Some('"') => {
+                cur.bump();
+                return Ok(());
+            }
+            Some(c) => {
+                cur.bump();
+                out.push(c);
+            }
+        }
+    }
+}
+
+/// A single-quoted segment: copied verbatim, may span lines.
+fn scan_single_quoted(
+    cur: &mut Cursor<'_>,
+    ctx: &ValueCtx<'_>,
+    out: &mut String,
+) -> Result<(), EnvFileError> {
+    let open_line = cur.line;
+    cur.bump(); // opening quote
+    loop {
+        match cur.peek() {
+            None => {
+                return Err(EnvFileError::unterminated_quote(
+                    ctx.origin, open_line, ctx.key, '\'',
+                ))
+            }
+            Some('\'') => {
+                cur.bump();
+                return Ok(());
+            }
+            Some(c) => {
+                cur.bump();
+                out.push(c);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +504,10 @@ mod tests {
             parse("A=1\r\nB=2\r\n").expect("CRLF parses"),
             map(&[("A", "1"), ("B", "2")])
         );
+        assert_eq!(
+            parse("C=\"x\r\ny\"\r\n").expect("CRLF inside a quoted value normalizes"),
+            map(&[("C", "x\ny")])
+        );
     }
 
     #[test]
@@ -481,5 +593,95 @@ mod tests {
             parse("FOO=1\nFoo=2\n").expect("names are case-sensitive"),
             map(&[("FOO", "1"), ("Foo", "2")])
         );
+    }
+
+    #[test]
+    fn strips_surrounding_quotes() {
+        assert_eq!(
+            parse("A=\"value\"\nB='value'\n").expect("surrounding quotes are stripped"),
+            map(&[("A", "value"), ("B", "value")])
+        );
+    }
+
+    #[test]
+    fn preserves_quoted_whitespace() {
+        assert_eq!(
+            parse("A=\"  padded  \"\nB='  padded  '\n").expect("quoted whitespace is kept"),
+            map(&[("A", "  padded  "), ("B", "  padded  ")])
+        );
+    }
+
+    #[test]
+    fn concatenates_segments() {
+        assert_eq!(
+            parse("A=one\" two\"' three'four\n").expect("segments concatenate in order"),
+            map(&[("A", "one two threefour")])
+        );
+    }
+
+    #[test]
+    fn double_quoted_keeps_inner_quotes() {
+        assert_eq!(
+            parse("A=\"it's fine\"\nB='say \"hi\"'\n").expect("inner quotes are literal content"),
+            map(&[("A", "it's fine"), ("B", "say \"hi\"")])
+        );
+    }
+
+    #[test]
+    fn empty_value_is_empty_string() {
+        assert_eq!(
+            parse("A=\nB= \nC=\"\"\nD=''\n").expect("KEY= is the empty string"),
+            map(&[("A", ""), ("B", ""), ("C", ""), ("D", "")])
+        );
+    }
+
+    #[test]
+    fn duplicate_key_last_wins() {
+        assert_eq!(
+            parse("A=first\nA=second\n").expect("the last definition wins"),
+            map(&[("A", "second")])
+        );
+    }
+
+    #[test]
+    fn multiline_double_quoted_value() {
+        assert_eq!(
+            parse("A=\"line1\nline2\"\nB=ok\n").expect("a double-quoted value may span lines"),
+            map(&[("A", "line1\nline2"), ("B", "ok")])
+        );
+    }
+
+    #[test]
+    fn multiline_single_quoted_value() {
+        assert_eq!(
+            parse("A='line1\nline2'\nB=ok\n").expect("a single-quoted value may span lines"),
+            map(&[("A", "line1\nline2"), ("B", "ok")])
+        );
+    }
+
+    #[test]
+    fn single_quoted_is_fully_literal() {
+        assert_eq!(
+            parse("A='back\\slash $NAME \\n'\n").expect("single quotes are fully literal"),
+            map(&[("A", "back\\slash $NAME \\n")])
+        );
+    }
+
+    #[test]
+    fn unterminated_quote_is_error() {
+        for text in ["A=\"never closes\n", "A='never closes\n"] {
+            let err = parse(text).expect_err("an unterminated quote is refused");
+            assert!(
+                err.to_string().contains("unterminated"),
+                "names the rule for {text:?}: {err}"
+            );
+        }
+        let err = parse("A=ok\nB=\"opens\nand runs on\n").expect_err("unterminated quote refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("line 2"),
+            "names the line the quote opened on: {msg}"
+        );
+        assert!(msg.contains("unterminated"), "names the rule: {msg}");
     }
 }
