@@ -27,8 +27,9 @@ server's ACLs, not by promises in a client.
 - **One reference format.** `vw://collection/item#field` today, `op://vault/item`,
   `vault://mount/path` tomorrow. Refs are the currency everywhere: CLI args,
   config, agent secret maps.
-- **Values are wrapped, logs are redacted.** Secret material only leaves the
-  process at the stdout boundary; `Debug`/`Display` print `<redacted>`.
+- **Values are wrapped, logs are redacted.** Secret material leaves the
+  process only at the stdout boundary of `get`/`export`, or the child
+  environment `run` assembles; `Debug`/`Display` print `<redacted>`.
   `--no-redact` requires an interactive TTY on both ends.
 - **Nothing plaintext at rest.** Tokens are encrypted under an Argon2id-derived
   key in a 0600 keyring file. No caches, no dumps, no master password stored.
@@ -83,6 +84,122 @@ look like SSH private keys are offered; passwords and other fields are
 never piped anywhere. Best effort by design: no agent, a dead socket, or
 a refusal never fails the fetch — the value still prints, with at most a
 one-line stderr note.
+
+## Running programs with secrets (run)
+
+```sh
+cryptile run --env-file prod.env -- ./deploy.sh --verbose
+```
+
+`run` resolves secret references in the child process's environment and starts
+your program with the result. The shape is
+`cryptile run [flags] -- <program> [args...]`: `--` ends cryptile's own
+arguments, and everything after it passes to the program verbatim, hyphens
+included.
+
+It accepts `--env-file FILE` (repeatable; later files win), `--no-env-file`,
+`--no-inherit-env`, `--passphrase-env VAR`, `--refresh-cache`, and
+`--allow-passphrase-interpolation`; the global `--state-dir` applies as it
+does to every command. `--refresh-cache` deletes the sync cache before the
+fetch, forcing a full sync and rewrite, as it does on `get`.
+
+A value is a reference only when the whole value is one
+(`vw://collection/item#field`); a value that merely embeds a reference inside
+a larger string passes through literally, with one stderr note naming the
+key, and a value that starts with a known scheme's `://` but fails to parse
+is exit 2. The program is executed directly — there is no implicit shell, so
+`cryptile run -- sh -c 'echo "$PASSWORD"'` is the way to get shell syntax.
+stdio passes through untouched.
+
+### Env files
+
+`--env-file FILE` loads an env file and is repeatable; later files win over
+earlier ones for the same key. With neither `--env-file` nor `--no-env-file`,
+`./.env` in the current directory is loaded when present, and stderr says
+`run: loaded ./.env (auto-discovered)`. An explicit path that is missing or
+unreadable is exit 2 naming the path — never a silent skip. `--no-env-file`
+disables discovery and conflicts with `--env-file`.
+
+Env files are read through a 1 MiB cap whatever their type — a FIFO,
+`/dev/stdin` or process substitution (`--env-file <(sops -d prod.env)`) works
+like a regular file. Content must be valid UTF-8 with no NUL byte. A `./.env`
+that is a FIFO makes `run` wait at open until a writer appears. Env files get
+no permission or ownership check — they hold references, not secrets.
+
+The grammar follows 1Password's documented `op run` env-file rules:
+`KEY=VALUE`, an optional leading `export `, blank lines and `#` comments,
+quoted segments that concatenate and may span lines, backslash escapes in
+unquoted and double-quoted text, `$NAME`/`${NAME}` interpolation,
+single-quoted text fully literal, `KEY=` for an empty value, and duplicate
+keys last-wins. Three deliberate deviations: the `export ` prefix is
+accepted, names are case-sensitive, and `${VAR:-default}` stays literal —
+there is no default-value expansion.
+
+Precedence follows the shell: for each key the inherited value wins,
+otherwise the env-file value, and among env files the later one wins. That
+applies before references are classified, so a shadowed file reference is
+parsed but never resolved. References resolve wherever they appear, the
+inherited environment included. Interpolation looks names up shell-first,
+then variables defined earlier in file order.
+
+### The passphrase never reaches the child
+
+The variable named by `--passphrase-env` is removed from the child's
+environment in every mode, whatever set it. The strip is by name: a second
+variable holding the same value that you exported passes to the child.
+
+By default an env file may not interpolate the passphrase variable — a line
+like `WRAP_PW=${CRYPTILE_PASSPHRASE}` is exit 2 naming the file, line and
+key, so a hostile auto-discovered `./.env` cannot copy the passphrase into
+the child. `--allow-passphrase-interpolation` (off by default) is the
+explicit opt-in: it permits an env file to interpolate the passphrase
+variable, handing the passphrase to the program under another key. Any env
+file, `./.env` included, can do so while the flag is set; the named variable
+itself is still removed from the child.
+
+### What the child inherits
+
+By default every non-reference inherited variable passes to the child
+unchanged — your exported secrets included; `run` overlays references on top
+of the environment it was started with. `--no-inherit-env` starts the child
+from a minimal set instead: `PATH HOME USER LOGNAME SHELL TMPDIR TMP TEMP
+TERM COLORTERM LANG LANGUAGE LC_* TZ`, plus env-file variables and resolved
+references. It is not a sandbox — the child still has the same user-level
+access as any other process. The minimal set is verified on unix only; the
+Windows key list is assumed.
+
+A bare program name is looked up through the PATH the child will get, so an
+env file's `PATH=` reaches the child only when the parent has no PATH, in
+both inherit modes. The inherited environment, full or minimal, carries the
+parent's PATH whenever the parent sets one, and the inherited value wins.
+
+With no references in the merged environment, `run` touches no state: no
+login, no passphrase, no cache — a plain env-file runner.
+
+### Exit codes
+
+`run` exits with the child's own status. Its pre-start failures use the
+CLI's typed codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | child exited 0 (or a no-reference run succeeded) |
+| 2 | usage: flags, missing `--`, empty program; env-file errors (unreadable, over 1 MiB, invalid UTF-8, NUL, grammar); a malformed reference-like value; a known scheme with no linked backend |
+| 3 | auth/state: not logged in, no passphrase path, unset or wrong passphrase, refresh failure |
+| 4 | transport, server or crypto failure |
+| 5 | item or field not found |
+| 6 | NUL in a resolved value |
+| 127 | the program itself cannot be started (not found or not executable) |
+| 128 + N | the child was killed by signal N (unix) |
+| other | the child's own exit code |
+
+A child that itself exits 2, 3, 4, 5 or 6 is indistinguishable from a cryptile
+pre-start failure — a wrapper that must tell them apart should have its
+program exit outside that range or write a marker.
+
+If cryptile alone is killed by a signal while it waits, it dies on that
+signal; the child keeps running unsupervised, and its status is never
+propagated.
 
 ## Development
 
