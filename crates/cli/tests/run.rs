@@ -418,6 +418,103 @@ fn run_env_file_exactly_cap_parsed() {
         .stdout(format!("{value_len}|reached"));
 }
 
+#[test]
+fn run_env_file_output_over_cap_is_exit_2() {
+    // A file far under the read cap whose interpolated output crosses 1 MiB:
+    // one 60,000-byte value referenced by many lines. B is line 1; K001..K018
+    // are lines 2..19; the 17th reference (line 18) is the one that crosses.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("amplified.env");
+    let mut body = format!("B=TOPSECRETTOKEN{}\n", "x".repeat(60_000 - 15));
+    for index in 1..=18 {
+        body.push_str(&format!("K{index:03}=$B\n"));
+    }
+    assert!(body.len() < CAP, "the file stays under the read cap");
+    fs::write(&path, &body).unwrap();
+    let marker = tmp.path().join("started-marker");
+    let started = std::time::Instant::now();
+    run_in(tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&path)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(
+            predicate::str::contains(path_text(&path))
+                .and(predicate::str::contains("line 18"))
+                .and(predicate::str::contains(
+                    "expanded variables exceed the 1048576-byte cap",
+                ))
+                .and(predicate::str::contains("TOPSECRETTOKEN").not()),
+        );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the amplified value must be refused without grinding"
+    );
+    assert_never_started(&marker);
+}
+
+#[test]
+fn run_env_file_output_at_cap_ok() {
+    // Keys plus expanded values sum to exactly the cap: a 60,000-byte value
+    // referenced by 16 lines, plus a literal tail that fills the remainder.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("at-cap.env");
+    let mut body = format!("B={}\n", "x".repeat(60_000));
+    for index in 1..=16 {
+        body.push_str(&format!("K{index:03}=$B\n"));
+    }
+    body.push_str(&format!("TAIL={}\n", "y".repeat(28_507)));
+    let sum = 1 + 60_000 + 16 * (4 + 60_000) + 4 + 28_507;
+    assert_eq!(sum, CAP, "the file's yield sums to the cap exactly");
+    fs::write(&path, &body).unwrap();
+    run_in(tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&path)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s' \"${#B}\" \"${#K016}\" \"${#TAIL}\"",
+        ])
+        .assert()
+        .success()
+        .stdout("60000|60000|28507");
+}
+
+#[test]
+fn run_env_file_output_cap_is_per_file() {
+    // Two explicit files each yield 600,030 bytes — under the cap on their
+    // own, together 1,200,060: both load and run proceeds.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut first = String::new();
+    for index in 1..=10 {
+        first.push_str(&format!("A{index:02}={}\n", "a".repeat(60_000)));
+    }
+    let mut second = String::new();
+    for index in 1..=10 {
+        second.push_str(&format!("B{index:02}={}\n", "b".repeat(60_000)));
+    }
+    let first = env_file(tmp.path(), "first.env", &first);
+    let second = env_file(tmp.path(), "second.env", &second);
+    assert!(10 * (3 + 60_000) <= CAP, "each file yields at most the cap");
+    assert!(10 * (3 + 60_000) * 2 > CAP, "together they exceed the cap");
+    run_in(tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&first)
+        .arg("--env-file")
+        .arg(&second)
+        .args(["--", "sh", "-c", "printf '%s|%s' \"${#A10}\" \"${#B10}\""])
+        .assert()
+        .success()
+        .stdout("60000|60000");
+}
+
 #[cfg(unix)]
 #[test]
 fn run_env_file_fifo_parsed() {

@@ -22,6 +22,7 @@ pub const ENV_FILE_CAP: usize = 1_048_576;
 #[derive(Debug)]
 enum Reason {
     OverCap { cap: usize },
+    ExpandedOverCap { cap: usize },
     Read(std::io::Error),
     InvalidUtf8,
     Nul,
@@ -48,6 +49,15 @@ impl EnvFileError {
             line: None,
             key: None,
             reason: Reason::OverCap { cap: ENV_FILE_CAP },
+        }
+    }
+
+    fn expanded_over_cap(path: &Path, line: usize) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            line: Some(line),
+            key: None,
+            reason: Reason::ExpandedOverCap { cap: ENV_FILE_CAP },
         }
     }
 
@@ -124,6 +134,9 @@ impl fmt::Display for EnvFileError {
         write!(f, ": ")?;
         match &self.reason {
             Reason::OverCap { cap } => write!(f, "file exceeds the {cap}-byte cap")?,
+            Reason::ExpandedOverCap { cap } => {
+                write!(f, "expanded variables exceed the {cap}-byte cap")?
+            }
             Reason::Read(error) => write!(f, "cannot read the file: {error}")?,
             Reason::InvalidUtf8 => write!(f, "contents are not valid UTF-8")?,
             Reason::Nul => write!(f, "contains a NUL byte")?,
@@ -277,6 +290,7 @@ pub fn parse_bytes(
     };
     let mut cur = Cursor::new(&normalized);
     let mut vars = BTreeMap::new();
+    let mut emitted = 0usize;
     while !cur.eof() {
         cur.skip_hspace();
         match cur.peek() {
@@ -318,7 +332,17 @@ pub fn parse_bytes(
             vars: &vars,
             excluded,
         };
-        let value = parse_value(&mut cur, &ctx, preceded_by_ws)?;
+        // The file's output cap: the keys and expanded values it defines,
+        // summed while it is parsed. The value may use what the earlier
+        // definitions left; the completion check catches a key alone that
+        // does not fit (the value is empty by then).
+        let budget = ENV_FILE_CAP.saturating_sub(emitted + key.len());
+        let value = parse_value(&mut cur, &ctx, preceded_by_ws, budget)?;
+        let total = emitted + key.len() + value.len();
+        if total > ENV_FILE_CAP {
+            return Err(EnvFileError::expanded_over_cap(origin, line));
+        }
+        emitted = total;
         vars.insert(key.to_string(), value);
     }
     Ok(vars)
@@ -356,15 +380,61 @@ impl ValueCtx<'_> {
     }
 }
 
+/// One value under construction, refusing to grow past the file's remaining
+/// output budget. The check runs before the bytes are appended, so an
+/// interpolation that would amplify past the cap is refused before its
+/// result is copied in.
+struct ValueBuilder<'a> {
+    out: String,
+    budget: usize,
+    origin: &'a Path,
+}
+
+impl<'a> ValueBuilder<'a> {
+    fn new(budget: usize, origin: &'a Path) -> Self {
+        Self {
+            out: String::new(),
+            budget,
+            origin,
+        }
+    }
+
+    fn push(&mut self, c: char, line: usize) -> Result<(), EnvFileError> {
+        if self.out.len() + c.len_utf8() > self.budget {
+            return Err(EnvFileError::expanded_over_cap(self.origin, line));
+        }
+        self.out.push(c);
+        Ok(())
+    }
+
+    fn push_str(&mut self, text: &str, line: usize) -> Result<(), EnvFileError> {
+        if self.out.len() + text.len() > self.budget {
+            return Err(EnvFileError::expanded_over_cap(self.origin, line));
+        }
+        self.out.push_str(text);
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    fn into_string(self) -> String {
+        self.out
+    }
+}
+
 /// Scan one value as a concatenation of unquoted, double-quoted and
 /// single-quoted segments. Trailing whitespace is trimmed only when the value
-/// ends in an unquoted segment, so quoted whitespace survives.
+/// ends in an unquoted segment, so quoted whitespace survives. `budget` is
+/// what this value may add before the file's output cap is crossed.
 fn parse_value(
     cur: &mut Cursor<'_>,
     ctx: &ValueCtx<'_>,
     preceded_by_ws: bool,
+    budget: usize,
 ) -> Result<String, EnvFileError> {
-    let mut out = String::new();
+    let mut out = ValueBuilder::new(budget, ctx.origin);
     let mut last_unquoted = false;
     let mut unquoted_tail_start = 0;
     let mut preceded = preceded_by_ws;
@@ -392,6 +462,7 @@ fn parse_value(
             }
         }
     }
+    let mut out = out.into_string();
     if last_unquoted {
         // Trim only the trailing whitespace the final unquoted run contributed,
         // so whitespace inside a preceding quoted segment survives.
@@ -408,7 +479,7 @@ fn parse_value(
 fn scan_unquoted(
     cur: &mut Cursor<'_>,
     ctx: &ValueCtx<'_>,
-    out: &mut String,
+    out: &mut ValueBuilder<'_>,
     preceded: &mut bool,
 ) -> Result<(), EnvFileError> {
     loop {
@@ -421,8 +492,11 @@ fn scan_unquoted(
             Some('\\') => {
                 cur.bump();
                 match cur.peek() {
-                    None | Some('\n') => out.push('\\'),
-                    Some(_) => out.push(scan_escape(cur)),
+                    None | Some('\n') => out.push('\\', cur.line)?,
+                    Some(_) => {
+                        let escaped = scan_escape(cur);
+                        out.push(escaped, cur.line)?;
+                    }
                 }
                 *preceded = false;
             }
@@ -431,8 +505,8 @@ fn scan_unquoted(
                 *preceded = false;
             }
             Some(c) => {
+                out.push(c, cur.line)?;
                 cur.bump();
-                out.push(c);
                 *preceded = c == ' ' || c == '\t';
             }
         }
@@ -443,7 +517,7 @@ fn scan_unquoted(
 fn scan_double_quoted(
     cur: &mut Cursor<'_>,
     ctx: &ValueCtx<'_>,
-    out: &mut String,
+    out: &mut ValueBuilder<'_>,
 ) -> Result<(), EnvFileError> {
     let open_line = cur.line;
     cur.bump(); // opening quote
@@ -460,12 +534,13 @@ fn scan_double_quoted(
             }
             Some('\\') => {
                 cur.bump();
-                out.push(scan_escape(cur));
+                let escaped = scan_escape(cur);
+                out.push(escaped, cur.line)?;
             }
             Some('$') => interpolate(cur, ctx, out)?,
             Some(c) => {
+                out.push(c, cur.line)?;
                 cur.bump();
-                out.push(c);
             }
         }
     }
@@ -477,7 +552,7 @@ fn scan_double_quoted(
 fn interpolate(
     cur: &mut Cursor<'_>,
     ctx: &ValueCtx<'_>,
-    out: &mut String,
+    out: &mut ValueBuilder<'_>,
 ) -> Result<(), EnvFileError> {
     let line = cur.line;
     cur.bump(); // '$'
@@ -489,7 +564,8 @@ fn interpolate(
             let name = cur.take_name();
             if cur.peek() == Some('}') {
                 cur.bump();
-                out.push_str(&ctx.lookup(name, line)?);
+                let value = ctx.lookup(name, line)?;
+                out.push_str(&value, line)?;
                 return Ok(());
             }
         }
@@ -498,15 +574,16 @@ fn interpolate(
         cur.pos = brace_pos;
         cur.line = brace_line;
         cur.bump(); // '{'
-        out.push_str("${");
+        out.push_str("${", line)?;
         return Ok(());
     }
     if matches!(cur.peek(), Some(c) if is_name_start(c)) {
         let name = cur.take_name();
-        out.push_str(&ctx.lookup(name, line)?);
+        let value = ctx.lookup(name, line)?;
+        out.push_str(&value, line)?;
         return Ok(());
     }
-    out.push('$');
+    out.push('$', line)?;
     Ok(())
 }
 
@@ -533,7 +610,7 @@ fn scan_escape(cur: &mut Cursor<'_>) -> char {
 fn scan_single_quoted(
     cur: &mut Cursor<'_>,
     ctx: &ValueCtx<'_>,
-    out: &mut String,
+    out: &mut ValueBuilder<'_>,
 ) -> Result<(), EnvFileError> {
     let open_line = cur.line;
     cur.bump(); // opening quote
@@ -549,8 +626,8 @@ fn scan_single_quoted(
                 return Ok(());
             }
             Some(c) => {
+                out.push(c, cur.line)?;
                 cur.bump();
-                out.push(c);
             }
         }
     }
@@ -1024,5 +1101,68 @@ mod tests {
         let from_shell = parse_bytes(b"A=$SECRET_PASS\n", Path::new("<test>"), &base, None)
             .expect("None excludes nothing");
         assert_eq!(from_shell["A"], "hunter2");
+    }
+
+    #[test]
+    fn expanded_output_at_cap_ok() {
+        // Keys plus expanded values sum to exactly ENV_FILE_CAP: one 60,000-byte
+        // value referenced by 16 lines, plus a literal tail that fills the rest.
+        let big = "x".repeat(60_000);
+        let base = map(&[("B", big.as_str())]);
+        let mut text = String::from("B=$B\n");
+        for index in 1..=16 {
+            text.push_str(&format!("K{index:03}=$B\n"));
+        }
+        text.push_str(&format!("TAIL={}\n", "y".repeat(28_507)));
+        let sum = 1 + 60_000 + 16 * (4 + 60_000) + 4 + 28_507;
+        assert_eq!(sum, ENV_FILE_CAP, "the fixture sums to the cap exactly");
+        let vars = parse_bytes(text.as_bytes(), Path::new("<test>"), &base, None)
+            .expect("a file yielding exactly the cap parses");
+        assert_eq!(vars.len(), 18);
+        assert_eq!(vars["TAIL"].len(), 28_507);
+    }
+
+    #[test]
+    fn expanded_output_one_byte_over_cap_is_error() {
+        // The same fixture, one byte larger: the tail line crosses the cap.
+        let big = "x".repeat(60_000);
+        let base = map(&[("B", big.as_str())]);
+        let mut text = String::from("B=$B\n");
+        for index in 1..=16 {
+            text.push_str(&format!("K{index:03}=$B\n"));
+        }
+        text.push_str(&format!("TAIL={}\n", "y".repeat(28_508)));
+        let err = match parse_bytes(text.as_bytes(), Path::new("<test>"), &base, None) {
+            Ok(_) => panic!("one byte over the cap must be refused"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("<test>"), "names the origin: {msg}");
+        assert!(msg.contains("line 18"), "names the crossing line: {msg}");
+        assert!(
+            msg.contains("expanded variables exceed the 1048576-byte cap"),
+            "names the rule and the cap: {msg}"
+        );
+        assert!(!msg.contains("yyyy"), "never the value: {msg}");
+    }
+
+    #[test]
+    fn expanded_output_names_the_crossing_line() {
+        // The value that crosses starts on line 2 but interpolates the large
+        // variable on line 3: the crossing line is 3, not the statement line.
+        let big = "x".repeat(600_000);
+        let base = map(&[("B", big.as_str())]);
+        let text = "K1=$B\nK2=\"text\n$B\"\n";
+        let err = match parse_bytes(text.as_bytes(), Path::new("<test>"), &base, None) {
+            Ok(_) => panic!("the second reference must cross the cap"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("line 3"), "names the crossing line: {msg}");
+        assert!(
+            msg.contains("expanded variables exceed the 1048576-byte cap"),
+            "names the rule and the cap: {msg}"
+        );
+        assert!(!msg.contains("xxxx"), "never the value: {msg}");
     }
 }
