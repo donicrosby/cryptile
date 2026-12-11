@@ -1125,6 +1125,32 @@ fn run_help_no_inherit_env_not_a_sandbox() {
         .stdout(predicate::str::contains("does not create a sandbox"));
 }
 
+/// The opt-in flag's warning is pinned wording: the full description must
+/// reach `run --help`, so a softened or truncated warning fails the suite.
+#[test]
+fn run_help_allow_passphrase_interpolation_warns() {
+    const PINNED: &str = concat!(
+        "Allow the keyring passphrase variable to be interpolated into env-file values, ",
+        "handing the passphrase to the program under another key. Any env file, including ",
+        "an auto-discovered ./.env, can do this while the flag is set. The passphrase ",
+        "variable itself is still removed from the child. Off by default; without ",
+        "--passphrase-env this flag has no effect."
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let assert = run_in(tmp.path())
+        .args(["run", "--help"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    // clap wraps help text to the terminal width; collapse whitespace so the
+    // comparison is still on the pinned characters, not the wrapping.
+    let collapsed = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        collapsed.contains(PINNED),
+        "run --help must carry the pinned --allow-passphrase-interpolation warning"
+    );
+}
+
 #[test]
 fn run_state_dir_override_honored() {
     let tmp = tempfile::tempdir().unwrap();

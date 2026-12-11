@@ -102,8 +102,10 @@ enum Command {
     ///
     /// Loads env files (the explicit `--env-file` list, or `./.env` when
     /// present), resolves whole-value references from the merged environment,
-    /// and starts the program with the result. `--` separates cryptile's own
-    /// flags from the program and its arguments.
+    /// and starts the program with the result. The program is executed
+    /// directly, with no implicit shell — `run -- sh -c '<command>'` is how to
+    /// run a shell string. `--` separates cryptile's own flags from the
+    /// program and its arguments.
     Run {
         /// Load variables from this env file (repeatable; later files win)
         #[arg(long = "env-file", value_name = "FILE", conflicts_with = "no_env_file")]
