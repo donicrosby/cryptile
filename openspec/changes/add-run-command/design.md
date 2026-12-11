@@ -302,8 +302,10 @@ Parse and interpolate each file in order against the running lookup view
 (inherited environment first, then file variables defined so far). The
 variable named by `--passphrase-env` is excluded from that lookup view, shell
 and file alike — cryptile still reads the real variable from the process
-environment to unseal; a value interpolating it is refused (D22). Overlay the
-inherited environment onto the accumulated file map (inherited wins); classify
+environment to unseal; a value interpolating it is refused (D22). The caller
+(`run.rs`) supplies the excluded name from `--passphrase-env` when it builds
+the lookup view for a file (D24). Overlay the inherited environment onto the
+accumulated file map (inherited wins); classify
 the merged view; resolve references; strip the passphrase variable; build the
 child environment; spawn. A shadowed file value is parsed for well-formedness
 but neither looked up by later interpolation nor resolved.
@@ -340,14 +342,23 @@ followed by a name start is literal. Single-quoted segments are copied verbatim.
 
 ### D24: Module contracts
 
-- `envfile::load(path: &Path, base: &BTreeMap<String, String>) ->
-  Result<BTreeMap<String, String>, EnvFileError>` — `File::open`, read through
-  `take(ENV_FILE_CAP + 1)` with `ENV_FILE_CAP: usize = 1_048_576`, over-cap →
-  error naming the path; then `parse_bytes`. Open/read errors name the path.
+- `envfile::load(path: &Path, base: &BTreeMap<String, String>, excluded:
+  Option<&str>) -> Result<BTreeMap<String, String>, EnvFileError>` —
+  `File::open`, read through `take(ENV_FILE_CAP + 1)` with `ENV_FILE_CAP:
+  usize = 1_048_576`, over-cap → error naming the path; then `parse_bytes`,
+  passing `excluded` through. Open/read errors name the path.
 - `envfile::parse_bytes(bytes: &[u8], origin: &Path, base: &BTreeMap<String,
-  String>)` — the pure entry unit tests use: UTF-8 validation, BOM skip, NUL
-  scan with line number, grammar, interpolation; duplicate keys last-wins.
-  Errors carry origin + line + reason; the CLI boundary maps them to exit 2.
+  String>, excluded: Option<&str>)` — the pure entry unit tests use: UTF-8
+  validation, BOM skip, NUL scan with line number, grammar, interpolation;
+  duplicate keys last-wins. `excluded` is the variable name supplied by
+  `--passphrase-env`, `None` when the flag is absent; interpolation treats
+  that name as absent from every lookup source, shell and file alike, and a
+  value interpolating it — `$NAME` or `${NAME}` in an unquoted or
+  double-quoted segment — is an error raised by `parse_bytes` carrying
+  origin, line, key and reason. Errors carry origin + line (where the rule
+  has a line) + reason; the interpolation refusal additionally carries the
+  key. The reason names the rule violated, never the line's content (D27).
+  The CLI boundary maps them to exit 2.
 - `ops::get_many(provider: &dyn Provider, session: Session, refs: &[Ref]) ->
   Result<(Session, Vec<SecretString>), ProviderError>` — values in input order;
   one `get_secret` per distinct `(scheme, locus)`; field selection identical to
@@ -366,9 +377,11 @@ followed by a name start is literal. Single-quoted segments are copied verbatim.
 — resolved values are exposed only here, via `expose_secret()`. stdio inherited
 by default. A bare program name is looked up through the PATH the child will
 get (the merged environment) — the `env` convention, never a separately
-captured parent PATH. Consequence: an env file's `PATH=` affects which program
-runs whenever it wins the merge — shadowed in the default mode when the parent
-sets PATH, effective under `--no-inherit-env` or when the parent has no PATH.
+captured parent PATH. Consequence: an env file's `PATH=` reaches the child
+only when the parent has no PATH, in both modes — the inherited environment,
+full or minimal, carries the parent's PATH whenever the parent sets one, and
+the inherited value wins. When the parent sets PATH, the child's PATH is the
+parent's PATH.
 After the async resolution completes, spawn and wait with std's blocking
 `.status()` (nothing else runs concurrently). Spawn error → stderr note naming
 the program + exit 127. `ExitStatus::code()` → that code; `None` → unix

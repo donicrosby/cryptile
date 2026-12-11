@@ -553,7 +553,7 @@ Once the program starts, and unless cryptile itself is killed by a signal while 
 - **AND** proved by run_program_not_executable_is_exit_127
 
 #### Scenario: program resolved through the child's PATH
-- **WHEN** an env file prepends a directory holding the program to PATH and the parent's PATH lacks it
+- **WHEN** an env file prepends a directory holding the program to PATH and the parent environment has no PATH (the test removes PATH from cryptile's own environment)
 - **THEN** `run -- <program>` starts that program
 - **AND** proved by run_program_resolved_through_child_path
 
