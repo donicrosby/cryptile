@@ -32,7 +32,8 @@ server's ACLs, not by promises in a client.
   environment `run` assembles; `Debug`/`Display` print `<redacted>`.
   `--no-redact` requires an interactive TTY on both ends.
 - **Nothing plaintext at rest.** Tokens are encrypted under an Argon2id-derived
-  key in a 0600 keyring file. No caches, no dumps, no master password stored.
+  key in a 0600 keyring file. No plaintext caches, no dumps, no master password
+  stored.
 
 ## Status
 
@@ -101,7 +102,9 @@ It accepts `--env-file FILE` (repeatable; later files win), `--no-env-file`,
 `--no-inherit-env`, `--passphrase-env VAR`, `--refresh-cache`, and
 `--allow-passphrase-interpolation`; the global `--state-dir` applies as it
 does to every command. `--refresh-cache` deletes the sync cache before the
-fetch, forcing a full sync and rewrite, as it does on `get`.
+fetch, forcing a full sync and rewrite, as it does on `get`. Every full sync
+rewrites that sealed cache, so a bare `cryptile list` on a fresh state
+directory warms it for the `get` that follows.
 
 A value is a reference only when the whole value is one
 (`vw://collection/item#field`); a value that merely embeds a reference inside
