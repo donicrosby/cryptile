@@ -1,7 +1,12 @@
 # cipher-field-mapping Specification
 
 ## Purpose
-TBD - created by archiving change support-all-cipher-types. Update Purpose after archive.
+
+Defines how the Vaultwarden backend maps the ciphers of a sync payload into
+the flat secret field bag a `get` ref selects from: every cipher type with
+its stable field names, Login URI array handling, notes and custom fields,
+the rule that a present field always carries a decrypted non-empty value,
+and tolerance of `null` where the payload shape implies an array.
 
 ## Requirements
 
@@ -72,12 +77,11 @@ name always denotes a decrypted, non-empty value.
 
 The sync-path deserialization SHALL treat a JSON `null` present where a
 sequence is expected — sync `ciphers`, profile `organizations`, cipher
-`fields`, login `uris`, and the `/api/collections` envelope's `data` — as
-that sequence's empty default instead of failing the response parse,
-because Vaultwarden emits present-as-null for empty collections where the
-shape implies an array. Members that are absent keep the existing empty
-default. A null in these members SHALL NOT surface as a
-malformed-response error.
+`fields`, login `uris`, and the `/api/collections` envelope's `data` —
+as that sequence's empty default instead of failing the response parse,
+because Vaultwarden emits present-as-null for empty collections where
+the shape implies an array. A null in these members SHALL NOT surface as
+a malformed-response error.
 
 #### Scenario: sync body with null collections parses fully
 
@@ -92,6 +96,10 @@ malformed-response error.
 - WHEN `/api/collections` returns `{"data": null}`
 - THEN the parse yields an empty collection list instead of a
   malformed-response error
+
+### Requirement: Absent sync payload members keep the empty default
+
+Members that are absent SHALL keep the existing empty default.
 
 #### Scenario: absent members unchanged
 

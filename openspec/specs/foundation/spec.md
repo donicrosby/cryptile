@@ -327,12 +327,10 @@ instructions.
 The Vaultwarden backend SHALL maintain a sealed on-disk cache of the
 vault index (collection and cipher names → ids, org keys) under the CLI
 state directory, sealed with a key derived from the account's user key
-via HKDF-SHA256 under the label `cryptile-sync-cache-v1`, so that
-secret fetches can resolve refs via a single targeted cipher request
-instead of a full-vault sync. The cache SHALL contain no access tokens
-and no cipher field values. A corrupt, foreign-account, or missing
-cache SHALL be treated as a cold cache and rebuilt, never surfaced to
-the user as an error.
+via HKDF-SHA256 under the label `cryptile-sync-cache-v1`, so that secret
+fetches can resolve refs via a single targeted cipher request instead of
+a full-vault sync. The cache SHALL contain no access tokens and no
+cipher field values.
 
 #### Scenario: warm hit resolves with one round-trip
 
@@ -342,6 +340,18 @@ the user as an error.
   the decrypted cipher name matches the requested item, and returns the
   secret without calling `/sync`
 
+#### Scenario: cache file is sealed at rest
+
+- **WHEN** the cache file is inspected
+- **THEN** it is a `crc1.<salt>.<iv>.<ct>.<mac>` line whose plaintext
+  contains org keys and names but no tokens and no cipher field values,
+  and a wrong user key fails the MAC indistinguishably from corruption
+
+### Requirement: Sync cache recovery
+
+A corrupt, foreign-account, or missing cache SHALL be treated as a cold
+cache and rebuilt, never surfaced to the user as an error.
+
 #### Scenario: cold miss does full sync and writes the cache
 
 - **WHEN** the cache is absent, corrupt, sealed for another account, or
@@ -349,13 +359,6 @@ the user as an error.
 - **THEN** the backend falls back to today's full sync + collections
   fetch, serves the secret, and writes a fresh cache; cache write
   failures are non-fatal
-
-#### Scenario: cache file is sealed at rest
-
-- **WHEN** the cache file is inspected
-- **THEN** it is a `crc1.<salt>.<iv>.<ct>.<mac>` line whose plaintext
-  contains org keys and names but no tokens and no cipher field values,
-  and a wrong user key fails the MAC indistinguishably from corruption
 
 #### Scenario: login rotates the cache correctly
 

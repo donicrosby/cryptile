@@ -1,7 +1,13 @@
 # cipher-key-unwrap Specification
 
 ## Purpose
-TBD - created by archiving change fix-cipher-level-key. Update Purpose after archive.
+
+Defines how the Vaultwarden backend decrypts a cipher that carries its own
+cipher-level `key`: unwrap that key under the cipher's container key
+(organization key or user key) and decrypt the cipher's fields with the
+result, use the container key directly when the field is absent or empty,
+and fail with a crypto error rather than silently dropping the cipher when
+the unwrap fails.
 
 ## Requirements
 
