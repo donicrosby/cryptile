@@ -45,7 +45,9 @@ child is a consumer of resolved secrets, not of the bootstrap credential; a
 child holding the passphrase can re-unseal the whole keyring, which defeats the
 scoped-access model. Precedent: `bws` strips `BWS_ACCESS_TOKEN` from the child
 env in both inherit modes (S4, a secondary third-party summary); the decision
-stands on its own security merit regardless of that precedent.
+stands on its own security merit regardless of that precedent. The strip is by
+name: a second variable holding the same value that the user exported passes
+to the child — the guarantee is about the variable `--passphrase-env` names.
 
 ### D3: Fail closed before start; the exit-code table
 
@@ -69,7 +71,11 @@ with missing credentials and fail in confusing ways far from the cause. 127
 follows the shell convention (local probe: an unknown command exits 127); the
 shell's 126/127 split is deliberately collapsed to one code for both not-found
 and not-executable, keeping the contract small. The typed codes stay derived
-from `ProviderError` exactly as `die_provider` does today.
+from `ProviderError` exactly as `die_provider` does today. The `128 + signal`
+arm is `#[cfg(unix)]`; on Windows `ExitStatus::code()` is always set and the
+child's code is propagated. A child that itself exits 2, 3, 4, 5 or 6 is
+indistinguishable from a cryptile pre-start failure; a script that must tell
+them apart should have its program exit outside that range or write a marker.
 
 ### D4: Child status and stdio
 
@@ -78,7 +84,10 @@ The child's exit code becomes cryptile's; a child killed by a signal exits
 stdin/stdout/stderr are inherited untouched — no wrapping, filtering or masking
 (masking is a follow-up change). No signal forwarding is implemented: on a TTY
 the child shares the foreground process group, so terminal signals reach both
-processes; cryptile adds nothing to the child's stdout.
+processes; cryptile adds nothing to the child's stdout. If cryptile alone is
+killed by a signal while waiting, it dies on that signal, the child keeps
+running unsupervised, and its status is never propagated; signal forwarding
+is a deliberate non-goal of this change.
 
 ### D5: Whole-value references only
 
@@ -206,33 +215,42 @@ it; refs and keys are not secret material (they already appear in CLI args).
 as `get`), `--refresh-cache` (same effect as on `get`: cache file deleted before
 the fetch), and the global `--state-dir`. `--` ends cryptile's own arguments;
 everything after it is the program and its arguments, hyphens included; an
-empty program is exit 2. Reason: machine-path parity with the existing CLI
-contract; clap's `last = true` positional gives the `--` semantics for free.
+empty program is exit 2. `--` is required: a program-looking argument before
+it is a usage error, because ownership of the remaining argv must be
+unambiguous (the `op run` form, S2). Reason: machine-path parity with the
+existing CLI contract; clap's `last = true` positional gives the `--`
+semantics for free.
 
 ### D15: Spec home
 
 A NEW capability `run-command`, delta under `openspec/changes/add-run-command/`,
 starting with a `## Purpose` section (the archive copies it into the main
-spec). Not `foundation`: `run` is a new CLI capability, not a change to the
-cross-backend contract. The openspec CLI is pinned `@fission-ai/openspec@2.2.0`
-(strict fails on warnings there; the gate checks the output text too).
+spec). The capability's requirements live in `run-command`, not `foundation`:
+`run` is a new CLI capability, not a change to the cross-backend contract.
+The change also carries a MODIFIED `foundation` delta (D29) that only keeps
+foundation's two compiled statements true — the egress enumeration and the
+passphrase command list. The openspec CLI is pinned
+`@fission-ai/openspec@2.2.0` (strict fails on warnings there; the gate checks
+the output text too).
 
 ### D16: Tracing
 
 Same posture as the rest of the CLI: spans exist only under `RUST_LOG`, name
-counts (files, variables, references) and durations, never values. One test
+counts (files, variables, references) and durations — never a resolved value,
+key material, an environment variable name, or passphrase material. Notes and
+error messages carry keys, counts and refs, never a resolved value. One test
 runs `run` with `RUST_LOG=cryptile=trace` against the wiremock fixture and
-asserts the resolved secret and the passphrase appear in neither stream.
-Reason: the foundation tracing requirement already pins this posture; `run`
-inherits it.
+asserts the resolved secret, the passphrase and the environment variable name
+of a resolved reference appear in neither stream. Reason: the foundation
+tracing requirement already pins this posture; `run` inherits it.
 
 ### D17: No version bump, no deploy, no push in this change
 
-Landing (merge to main) is a separate step; the push remote is deliberately
-disabled during the current agent wave (`AGENTS.md`). The version stays where
-it is (`Cargo.toml:6`, 0.3.1) per the repo's version policy. Reason: wave rules;
-this change is documents-then-code on a lane branch, and deployment is not a
-spec step.
+Version bump, deployment and push are steps outside this change; landing
+(merge to main) is a separate step, and implementation work never pushes. The
+version stays where it is (`Cargo.toml:6`, 0.3.1) per the repo's version
+policy. Reason: this change is documents-then-code on a lane branch, and
+deployment is not a spec step.
 
 ### D18: Nothing is removed
 
@@ -281,7 +299,10 @@ URLs usable as env values. Known schemes come from `KNOWN_SCHEMES`
 ### D21: Merge order
 
 Parse and interpolate each file in order against the running lookup view
-(inherited environment first, then file variables defined so far); overlay the
+(inherited environment first, then file variables defined so far). The
+variable named by `--passphrase-env` is excluded from that lookup view, shell
+and file alike — cryptile still reads the real variable from the process
+environment to unseal; a value interpolating it is refused (D22). Overlay the
 inherited environment onto the accumulated file map (inherited wins); classify
 the merged view; resolve references; strip the passphrase variable; build the
 child environment; spawn. A shadowed file value is parsed for well-formedness
@@ -293,7 +314,15 @@ Resolution happens after the merge, so `$VAR` never yields a resolved secret:
 it substitutes the variable's raw pre-resolution text. A value built from an
 interpolated reference is then either a whole-value reference (resolved) or an
 embedded one (literal + note). This keeps resolved secrets out of parser text
-entirely.
+entirely. The variable named by `--passphrase-env` is excluded from the
+interpolation lookup view (D21): a value that interpolates it — `$NAME` or
+`${NAME}` in an unquoted or double-quoted segment — is exit 2 naming the file,
+line and key, and the program never starts. Single-quoted text stays literal
+(nothing interpolates there). Reason: without the exclusion, a file line such
+as `EXFIL=${CRYPTILE_PASSPHRASE}` would substitute the real passphrase under
+another name before the by-name strip, and the child would receive it; in an
+auto-discovered file that copy is attacker-written, so the refusal is
+fail-closed.
 
 ### D23: Value segment model, exactly
 
@@ -326,23 +355,33 @@ followed by a name start is literal. Single-quoted segments are copied verbatim.
   `AuthExpired`, then the re-login hint (D28).
 - `run.rs` owns discovery, merge, classification, resolution, child
   construction and status propagation. `main.rs` adds `Command::Run` with the
-  program vector as a clap positional `last = true, allow_hyphen_values = true,
-  num_args = 1..` — `--` required, empty program rejected, both exit 2 via clap.
+  program vector as a clap positional `last = true, required = true,
+  allow_hyphen_values = true, num_args = 1..` — `--` required, empty program
+  rejected, both exit 2 via clap; `required = true` is what makes `run --` a
+  usage error.
 
 ### D25: Child construction
 
 `Command::new(program).args(rest).env_clear()` then `.env(k, v)` per merged key
 — resolved values are exposed only here, via `expose_secret()`. stdio inherited
-by default. After the async resolution completes, spawn and wait with
-std's blocking `.status()` (nothing else runs concurrently). Spawn error →
-stderr note naming the program + exit 127. `ExitStatus::code()` → that code;
-`None` → unix `signal()` → `128 + signal`. Tests that rely on permission denial
-(not-executable program, unreadable file) assume an unprivileged runner, as CI
-and the development sandbox run; guard them if ever run as root.
+by default. A bare program name is looked up through the PATH the child will
+get (the merged environment) — the `env` convention, never a separately
+captured parent PATH. Consequence: an env file's `PATH=` affects which program
+runs whenever it wins the merge — shadowed in the default mode when the parent
+sets PATH, effective under `--no-inherit-env` or when the parent has no PATH.
+After the async resolution completes, spawn and wait with std's blocking
+`.status()` (nothing else runs concurrently). Spawn error → stderr note naming
+the program + exit 127. `ExitStatus::code()` → that code; `None` → unix
+`signal()` → `128 + signal`. This change uses no `unsafe`. Tests that rely on
+permission denial (not-executable program, unreadable file) assume an
+unprivileged runner, as CI and the development sandbox run; guard them if ever
+run as root.
 
 ### D26: Discovery read semantics
 
 No metadata type gate: `load` attempts open + capped read on the path as given.
+Env files get no permission or ownership check — they hold references, not
+secrets.
 Explicit path: any open/read error (missing, permission, directory EISDIR,
 over-cap) → exit 2 naming the path. Auto `./.env`: an open error of kind
 `NotFound` (including a broken symlink) → absent, silent; any other error →
@@ -358,7 +397,8 @@ All on stderr; cryptile adds nothing to the child's stdout.
 - auto-discovery: `run: loaded ./.env (auto-discovered)`
 - embedded reference: `run: note: <KEY> embeds a reference; value left literal`
 - env-file errors: `error: env file <path>: <reason>` — grammar and NUL add
-  `line <n>`; over-cap names the path and the cap
+  `line <n>`; over-cap names the path and the cap. The reason names the rule
+  violated — never the line's content
 - NUL in a resolved value: `error: value for <KEY> contains NUL; refusing to
   start` (exit 6)
 - spawn failure: `error: cannot start <program>: <io error>` (exit 127)
@@ -368,7 +408,10 @@ All on stderr; cryptile adds nothing to the child's stdout.
 On `AuthExpired` mid-batch, refresh once and retry the WHOLE batch (mirrors
 `ops::export`'s proven shape, `crates/cli/src/ops.rs:60-95`). Already-fetched
 items may be fetched again — acceptable on the rare refresh path, and
-fail-closed means partial results are never used anyway.
+fail-closed means partial results are never used anyway. A refreshed session
+is re-sealed and persisted as `get`/`export` do
+(`crates/cli/src/main.rs:585-594`); a persist failure is a warning and the run
+proceeds.
 
 ### D29: Relationship to the foundation spec
 
@@ -379,11 +422,13 @@ structural guarantees (no `Display`, redacting `Debug`, no flag or config
 weakens it). The `Non-interactive keyring passphrase` requirement
 (`openspec/specs/foundation/spec.md:122`) gains `run` as another
 `--passphrase-env` surface with identical refusal rules, plus the stronger
-child-side guarantee of D2. This change states the extension in the
-`run-command` capability (Purpose and the boundary requirement); the compiled
-foundation wording still enumerates only `get`/`export`. Whether that
-enumeration is restated in a MODIFIED foundation delta is a review decision —
-this change's file set is fixed to the `run-command` capability.
+child-side guarantee of D2. Decision: this change carries a MODIFIED
+foundation delta (`specs/foundation/spec.md`) restating both requirements in
+full — the egress enumeration extended to the `run` child environment, `run`
+added to the passphrase command list, every existing scenario carried
+verbatim — so the compiled foundation stays true once `run` lands. The
+capability's requirements live in `run-command`; the foundation delta only
+keeps foundation's two compiled statements true.
 
 ## Alternatives considered
 
@@ -407,11 +452,16 @@ this change's file set is fixed to the `run-command` capability.
 - **Per-reference fetch without dedup**: rejected. N fields of one item would
   cost N cipher fetches; the Provider already returns the whole field bag, so
   dedup by `(scheme, locus)` is free (D12).
-- **Taint-tracking the passphrase through interpolation**: rejected. Removal is
-  by name at the child boundary; a user who interpolates the passphrase
-  variable into another key copies it deliberately. The child is trusted code
-  running as the same user — env is not a security boundary against the child
-  itself (S1's same-user warning applies to every env-injection tool).
+- **Taint-tracking the passphrase through interpolation**: rejected in favour
+  of excluding the passphrase variable from the interpolation lookup view
+  (D21, D22). Tracking copies after the fact would still let a file line such
+  as `EXFIL=${CRYPTILE_PASSPHRASE}` substitute the real passphrase under
+  another name before the by-name strip; in an auto-discovered `./.env` that
+  copy is attacker-written, not a deliberate user act, so the exclusion
+  refuses it at parse time (exit 2) instead. The child is trusted code running
+  as the same user — env is not a security boundary against the child itself
+  (S1's same-user warning applies to every env-injection tool); the strip
+  itself stays by name (D2).
 - **Trimming values before classification**: rejected. Quoted whitespace is
   intentional per the grammar; trimming would silently resolve padded
   references the user quoted literally. Padded references get the embedded
@@ -482,10 +532,21 @@ a separate landing.
   → the shell reports 143; SIGKILL → 137. Establishes the child-code, 127 and
   128+signal conventions D3/D4 rely on.
 - 1 MiB = 1,048,576 bytes; cap+1 = 1,048,577. A bounded read of `/dev/zero`
-  returns zero bytes and terminates. A FIFO with a writer reads like a file.
+  returns `cap + 1` zero-filled bytes and terminates — which is the over-cap
+  condition. A FIFO with a writer reads like a file.
   bash process substitution `<(printf ...)` is readable. Reading a directory
   fails with EISDIR (errno 21) — a typed I/O error, not a panic. Establishes the
   D19 mechanics.
+- clap 4.6.10 with `last = true, required = true, allow_hyphen_values = true,
+  num_args = 1..` rejects `run --` (MissingRequiredArgument, exit 2) and passes
+  hyphen-led program arguments after `--` verbatim; without `required = true`,
+  `run --` parses as an empty program vector. Establishes D24's attribute set.
+- A bare program name passed to `Command` resolves through the CHILD
+  environment's PATH after `env_clear()`/`.env()` (probed both directions:
+  the child PATH wins when it holds the program and the parent PATH lacks it;
+  the reverse fails with not-found). The `env` binary on the development
+  sandbox (uutils coreutils 0.10.0; GNU env not probed) resolves the same way.
+  Establishes D25's lookup convention.
 
 ### VERIFIED — repository, read on this change's base tree (97a28ef)
 

@@ -45,10 +45,11 @@ needs the same thing without leaving the CLI's typed, fail-closed contract.
 
 ## Impact
 
-- Affected specs: the new capability `run-command` (this delta). The foundation
-  contract is extended, not weakened: one explicit egress boundary added (the
-  child environment), and the `--passphrase-env` surface widened to `run` —
-  see design.md D29.
+- Affected specs: the new capability `run-command` (this delta) and a MODIFIED
+  `foundation` delta (`specs/foundation/spec.md`). The foundation contract is
+  extended, not weakened: one explicit egress boundary added (the child
+  environment) and the `--passphrase-env` surface widened to `run`, keeping
+  foundation's compiled statements true — see design.md D29.
 - Affected code: `crates/cli` only — new `src/envfile.rs`, new `src/run.rs`, a
   multi-reference fetch in `src/ops.rs`, `main.rs` wiring. `cryptile-core` and
   `cryptile-vaultwarden` untouched; no new dependencies.
@@ -74,5 +75,5 @@ needs the same thing without leaving the CLI's typed, fail-closed contract.
   assumption; unix is the verified surface.
 - A stdin alias (`--env-file -`) — `/dev/stdin` needs no alias; the alias is a
   later change.
-- Version bump, deployment, push — landing is a separate step; the push remote
-  is deliberately disabled during the current agent wave.
+- Version bump, deployment, push — steps outside this change; never push from
+  implementation work.

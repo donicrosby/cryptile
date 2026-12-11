@@ -25,8 +25,13 @@ The CLI SHALL provide `cryptile run [flags] -- <program> [args...]`, executing t
 
 #### Scenario: shell semantics are explicit
 - **WHEN** the user wants a shell string
-- **THEN** `run -- sh -c '<string>'` is the way to get one; no `--shell` flag exists
+- **THEN** `run -- sh -c '<string>'` is the way to get one
 - **AND** proved by run_child_exit_code_propagates
+
+#### Scenario: no shell flag
+- **WHEN** `run` is given `--shell` before `--`
+- **THEN** cryptile exits 2 as an unknown argument
+- **AND** proved by run_shell_flag_is_usage_error
 
 ### Requirement: Env file selection flags
 
@@ -54,7 +59,7 @@ The CLI SHALL provide `cryptile run [flags] -- <program> [args...]`, executing t
 
 ### Requirement: Env file discovery
 
-With no `--env-file` and no `--no-env-file`, `run` SHALL load `./.env` in the current directory and announce it on stderr exactly as `run: loaded ./.env (auto-discovered)`. An absent `./.env` SHALL load nothing, silently. An explicitly named file that is missing or unreadable SHALL exit 2 naming the path, never a silent skip.
+With no `--env-file` and no `--no-env-file`, `run` SHALL load `./.env` in the current directory and announce it on stderr exactly as `run: loaded ./.env (auto-discovered)`. An absent `./.env` SHALL load nothing, silently. An explicitly named file that is missing or unreadable SHALL exit 2 naming the path, never a silent skip. A `./.env` that is a FIFO blocks at open until a writer appears.
 
 #### Scenario: auto-discovered file loads and announces
 - **WHEN** a readable `./.env` exists and no env-file flag is given
@@ -99,6 +104,11 @@ Every env file, explicit or auto-discovered, SHALL be read through a 1 MiB size 
 - **WHEN** `--env-file` names a FIFO fed valid content
 - **THEN** it is read like any other file and its variables reach the child
 - **AND** proved by run_env_file_fifo_parsed
+
+#### Scenario: FIFO over cap
+- **WHEN** more than 1 MiB is fed through a FIFO
+- **THEN** cryptile exits 2 naming the path and terminates
+- **AND** proved by run_env_file_fifo_over_cap_is_exit_2
 
 #### Scenario: dev/stdin parsed
 - **WHEN** `--env-file /dev/stdin` is given and valid content is piped to cryptile's stdin
@@ -250,13 +260,13 @@ The parser SHALL read `KEY=VALUE` statements, KEY matching `[A-Za-z_][A-Za-z0-9_
 - **AND** proved by case_sensitive_names
 
 #### Scenario: grammar errors surface as exit 2
-- **WHEN** an env file holds a malformed line
-- **THEN** `run` exits 2 with a message naming the file and line
+- **WHEN** an env file holds a malformed line whose content holds a recognizable literal
+- **THEN** `run` exits 2 with a message naming the file and line and the rule violated, and the message does not contain the literal
 - **AND** proved by run_grammar_error_names_file_and_line
 
 ### Requirement: Env file interpolation
 
-Unquoted and double-quoted segments SHALL interpolate `$NAME` and `${NAME}`, NAME matching `[A-Za-z_][A-Za-z0-9_]*`, against the merged view: the inherited environment first, then file variables defined so far in file order. Single-quoted segments SHALL NOT interpolate. Interpolation SHALL substitute raw pre-resolution values; resolved secrets never feed back into it.
+Unquoted and double-quoted segments SHALL interpolate `$NAME`/`${NAME}` (NAME `[A-Za-z_][A-Za-z0-9_]*`) against the merged view: inherited environment first, then file variables defined so far in file order. The variable named by `--passphrase-env` SHALL be excluded from that view, shell and file alike; interpolating it SHALL exit 2 naming file, line and key, and the program SHALL never start. Single-quoted segments SHALL NOT interpolate. Substitution SHALL use raw pre-resolution values only.
 
 #### Scenario: dollar form
 - **WHEN** an unquoted or double-quoted segment contains `$NAME` and NAME is defined
@@ -282,6 +292,11 @@ Unquoted and double-quoted segments SHALL interpolate `$NAME` and `${NAME}`, NAM
 - **WHEN** NAME is undefined
 - **THEN** the substitution is the empty string
 - **AND** proved by undefined_name_is_empty
+
+#### Scenario: forward reference is empty
+- **WHEN** a value interpolates a name that only a later line defines
+- **THEN** the substitution is the empty string
+- **AND** proved by forward_reference_is_empty
 
 #### Scenario: dollar without a name stays literal
 - **WHEN** `$` is not followed by a name start
@@ -312,6 +327,11 @@ Unquoted and double-quoted segments SHALL interpolate `$NAME` and `${NAME}`, NAM
 - **WHEN** a variable holds a reference and a later value interpolates it
 - **THEN** the substitution is the reference text, not the resolved secret
 - **AND** proved by interpolation_uses_raw_values
+
+#### Scenario: passphrase variable is not interpolatable
+- **WHEN** an env file value interpolates the variable named by `--passphrase-env`
+- **THEN** cryptile exits 2 naming the file, line and key, and the program never starts
+- **AND** proved by run_passphrase_var_not_interpolatable
 
 #### Scenario: interpolated whole-value reference resolves
 - **WHEN** interpolation produces a value that is exactly a reference
@@ -350,6 +370,11 @@ For each key the child environment SHALL take the inherited shell value when the
 - **WHEN** `--no-inherit-env` is given on unix
 - **THEN** the child environment holds only the inherited keys PATH HOME USER LOGNAME SHELL TMPDIR TMP TEMP TERM COLORTERM LANG LANGUAGE LC_* TZ (those present in the parent), plus env-file keys; other inherited keys are absent
 - **AND** proved by run_no_inherit_env_minimal_set
+
+#### Scenario: env file value wins for a dropped shell key
+- **WHEN** `--no-inherit-env` is given and the shell sets a key outside the minimal set that an env file also defines
+- **THEN** the child receives the env file's value
+- **AND** proved by run_no_inherit_env_file_value_wins_for_dropped_shell_key
 
 #### Scenario: help says not a sandbox
 - **WHEN** `run --help` is printed
@@ -434,6 +459,16 @@ A merged value SHALL be a secret reference if and only if the entire value, afte
 - **THEN** the cache file is deleted before the fetch, forcing a full sync and rewrite
 - **AND** proved by run_refresh_cache_forces_full_sync
 
+#### Scenario: a refreshed session is persisted
+- **WHEN** a refresh rotates the session during a run
+- **THEN** the refreshed session is re-sealed and persisted, as `get` and `export` do
+- **AND** proved by run_refreshed_session_is_persisted
+
+#### Scenario: persist failure is a warning
+- **WHEN** re-sealing the refreshed session fails to persist
+- **THEN** cryptile prints a warning and the run proceeds and succeeds
+- **AND** proved by run_session_persist_failure_warns_and_proceeds
+
 ### Requirement: Fail-closed start
 
 Every reference SHALL resolve and every value validate before the program starts; any failure SHALL abort with the typed exit code and the program SHALL never start. With no references in the merged environment, `run` SHALL touch no state, need no login or passphrase, and act as a plain dotenv runner.
@@ -495,7 +530,7 @@ Every reference SHALL resolve and every value validate before the program starts
 
 ### Requirement: Exit status propagation
 
-Once the program starts, cryptile's exit status SHALL be the child's: its exit code, or `128 + signal` on unix when a signal kills it. A program that cannot be started — not found or not executable — SHALL exit 127, the one new code. Codes 2/3/4/5/6 remain cryptile's own pre-start failures.
+Once the program starts, and unless cryptile itself is killed by a signal while it waits, cryptile's exit status SHALL be the child's: its exit code, or `128 + signal` on unix when a signal kills the child. A program that cannot be started — not found or not executable — SHALL exit 127, the one new code. Codes 2/3/4/5/6 remain cryptile's own pre-start failures.
 
 #### Scenario: child exit code propagates
 - **WHEN** the child exits with a nonzero code
@@ -516,6 +551,11 @@ Once the program starts, cryptile's exit status SHALL be the child's: its exit c
 - **WHEN** the program exists but cannot be executed
 - **THEN** cryptile exits 127 naming the program
 - **AND** proved by run_program_not_executable_is_exit_127
+
+#### Scenario: program resolved through the child's PATH
+- **WHEN** an env file prepends a directory holding the program to PATH and the parent's PATH lacks it
+- **THEN** `run -- <program>` starts that program
+- **AND** proved by run_program_resolved_through_child_path
 
 #### Scenario: stdio inherited untouched
 - **WHEN** the child reads stdin and writes stdout and stderr
@@ -553,11 +593,11 @@ Resolved values SHALL exist as `SecretString` until the `Command::env` boundary 
 
 ### Requirement: Tracing counts only
 
-`run` SHALL emit tracing spans only under `RUST_LOG`, carrying counts — files, variables, references — and durations, never values, keys or passphrase material. Notes and error messages SHALL carry keys, counts and refs, never a resolved value.
+`run` SHALL emit tracing spans only under `RUST_LOG`, carrying counts — files, variables, references — and durations, never a resolved value, key material, an environment variable name, or passphrase material. Notes and error messages SHALL carry keys, counts and refs, never a resolved value.
 
 #### Scenario: trace leaks nothing
 - **WHEN** run executes against the fixture with `RUST_LOG=cryptile=trace`
-- **THEN** spans appear and neither stream contains the resolved secret or the passphrase
+- **THEN** spans appear and neither stream contains the resolved secret, the passphrase, or the environment variable name of a resolved reference
 - **AND** proved by run_tracing_leaks_nothing
 
 #### Scenario: silent without RUST_LOG
