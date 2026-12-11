@@ -80,11 +80,10 @@ SHALL be refused the same way.
 
 The `agent` subcommand SHALL require at least one `--allow` ref. Before the
 socket is created it SHALL resolve, decrypt and parse every allowlisted ref
-into a usable signing key. A ref that fails to resolve or decrypt, or whose
-value is not an unencrypted OpenSSH-format private key, SHALL abort startup
-with a nonzero exit and an error naming the ref, never key material. An
-OpenSSH key SHALL parse whatever its PEM line width. Keys that are not on the
-allowlist SHALL never be listed or served.
+into a usable signing key. A ref that fails to resolve or decrypt, whose
+value is not an unencrypted OpenSSH-format private key, or that cannot
+produce a signature its own public half verifies, SHALL abort startup with a
+nonzero exit and an error naming the ref, never key material.
 
 #### Scenario: empty allowlist is a usage error
 
@@ -110,12 +109,32 @@ allowlist SHALL never be listed or served.
   protected by a passphrase
 - **THEN** the daemon exits nonzero with the ref named and no socket created
 
+#### Scenario: unusable key aborts startup
+
+- **WHEN** an allowlisted ref resolves to a key that cannot produce a
+  signature its own public half verifies, such as an RSA key shorter than
+  2048 bits
+- **THEN** the daemon exits nonzero with the ref named and no socket created
+
+### Requirement: Exactly the allowlisted keys
+
+An allowlisted value SHALL hold exactly one key: an OpenSSH key SHALL parse
+whatever its PEM line width, and anything but whitespace after its PEM armor
+SHALL abort startup naming the ref. Keys that are not on the allowlist SHALL
+never be listed or served.
+
 #### Scenario: line width does not decide parseability
 
 - **WHEN** an allowlisted ref holds a valid OpenSSH private key whose PEM
   body is wrapped at 64 columns, at another width, on a single line, or with
   CRLF line endings
 - **THEN** the key loads and the daemon starts
+
+#### Scenario: trailing data is refused
+
+- **WHEN** an allowlisted value carries a second key or any non-whitespace
+  data after its PEM armor
+- **THEN** the daemon exits nonzero with the ref named and no socket created
 
 #### Scenario: non-allowlisted keys stay hidden
 
@@ -137,9 +156,19 @@ restarting the daemon.
 
 ### Requirement: Private keys stay in memory
 
-Private key material SHALL exist only in memory for the daemon's lifetime,
-zeroized on drop, and SHALL never be written to disk or printed. The `Debug`
-output of a loaded key SHALL show its comment and its fingerprint only.
+Private key material SHALL exist only in the daemon's process memory, zeroized
+on drop; the daemon SHALL write none to disk and print none. Before any key
+is loaded it SHALL disable core dumps, so that a crash cannot write one
+either, and SHALL clear the dumpable flag where the kernel allows it,
+reporting on stderr when it cannot. The `Debug` output of a loaded key SHALL
+show its comment and its fingerprint only.
+
+#### Scenario: core dumps are disabled
+
+- **WHEN** the daemon is serving
+- **THEN** its core-dump limit is 0
+- **AND** where the dumpable flag could be cleared, a same-user process
+  cannot read the daemon's memory or environment through `/proc`
 
 #### Scenario: debug output leaks no key material
 
@@ -164,50 +193,72 @@ and the served identities SHALL be unchanged.
 
 ### Requirement: Socket path and permissions
 
-The daemon SHALL create its unix socket with mode 0600 at `--socket PATH` or,
+The daemon SHALL create its unix socket owner-only from its first moment,
+whatever the umask it was started under, at an absolute `--socket PATH` or,
 by default, at `cryptile-agent.sock` under `$XDG_RUNTIME_DIR`, falling back to
-the system temp directory when that variable is unset.
+the system temp directory when that variable is unset or empty. A relative
+socket path SHALL be a usage error.
 
 #### Scenario: socket mode is 0600
 
-- **WHEN** the daemon binds its socket
+- **WHEN** the daemon binds its socket under a permissive umask
 - **THEN** the path's mode is 0600 (owner read/write only)
+
+#### Scenario: relative socket path refused
+
+- **WHEN** `--socket` names a relative path
+- **THEN** the CLI exits 2 without creating a socket
 
 #### Scenario: default path follows the runtime directory
 
 - **WHEN** no `--socket` is given and `$XDG_RUNTIME_DIR` is set
 - **THEN** the socket path is `cryptile-agent.sock` inside that directory
-- **AND** without `$XDG_RUNTIME_DIR` the path is `cryptile-agent.sock` in the
-  system temp directory
+- **AND** with `$XDG_RUNTIME_DIR` unset or empty the path is
+  `cryptile-agent.sock` in the system temp directory
 
 ### Requirement: Live sockets are never stolen
 
-Before binding, a socket at the target path SHALL be probed. A path that
-accepts a connection SHALL abort startup with an error naming the path,
-leaving the existing socket in place. A path whose connection is refused
-SHALL be unlinked and rebound.
+Before binding, an existing socket path SHALL be probed. A path that accepts a
+connection, or that neither accepts nor refuses within a bounded time, SHALL
+abort startup with an error naming the path, leaving it in place. Only a
+socket file whose connection is refused SHALL be unlinked and rebound; any
+other file at the path SHALL be left untouched and startup SHALL abort.
 
 #### Scenario: connectable socket never stolen
 
-- **WHEN** the target socket path accepts a connection, whether it answers as
-  a working agent or sits unresponsive
+- **WHEN** the target socket path accepts a connection
 - **THEN** the daemon exits nonzero with an error naming the path, and the
   pre-existing socket keeps serving
 
+#### Scenario: unresponsive socket never stolen
+
+- **WHEN** the target socket path neither accepts nor refuses a connection,
+  as with a listener whose backlog is full
+- **THEN** the daemon exits nonzero with an error naming the path, without
+  hanging
+
 #### Scenario: refused-connection socket reclaimed
 
-- **WHEN** the target path exists but connecting to it is refused
+- **WHEN** the target path holds a socket file and connecting to it is refused
 - **THEN** the daemon unlinks it, binds a fresh socket, and serves
+
+#### Scenario: a file that is not a socket is left alone
+
+- **WHEN** the target path holds a regular file
+- **THEN** the daemon exits nonzero with an error naming the path, and the
+  file is unchanged
 
 ### Requirement: Clean shutdown and quiet output
 
 The daemon SHALL write nothing to stdout. At startup it SHALL print one
-stderr line naming the socket path and the number of keys served. On SIGINT
-or SIGTERM it SHALL unlink the socket and exit 0.
+stderr line naming the socket path and the number of keys served (and one
+warning line more only when the dumpable flag could not be cleared). On
+SIGINT, SIGTERM or SIGHUP it SHALL unlink the socket and exit 0; a failure
+after the socket is bound SHALL not leave the socket file behind.
 
 #### Scenario: clean shutdown unlinks
 
-- **WHEN** the daemon receives SIGINT or SIGTERM
+- **WHEN** the daemon receives SIGINT, SIGTERM or SIGHUP
 - **THEN** the socket file is removed and the process exits 0
 
 #### Scenario: startup line names the socket
@@ -219,17 +270,19 @@ or SIGTERM it SHALL unlink the socket and exit 0.
 ### Requirement: Quiet hand-off suppression on get
 
 The CLI SHALL accept `--no-print` on `get` only together with `--agent`;
-without `--agent` it SHALL be a usage error. When the hand-off succeeded the
-fetched value SHALL NOT be printed to stdout. When the hand-off was skipped
-or refused the value SHALL print exactly as without the flag, with a one-line
-stderr note saying why. The best-effort contract of `--agent` is unchanged.
+without `--agent` it SHALL be a usage error. The hand-off SHALL count as
+successful when `ssh-add` exits 0; the CLI SHALL NOT re-check that the agent
+retained the key. When the hand-off succeeded the fetched value SHALL NOT be
+printed to stdout. When it was skipped or refused the value SHALL print as
+without the flag, with a one-line stderr note saying why. The best-effort
+contract of `--agent` is unchanged.
 
 #### Scenario: successful hand-off suppresses the print
 
-- **WHEN** `get --agent --no-print` runs with a reachable agent and the value
-  is an SSH private key
-- **THEN** nothing is printed to stdout, the exit code is 0, and the agent
-  lists the key
+- **WHEN** `get --agent --no-print` runs with `SSH_AUTH_SOCK` set, an
+  `ssh-add` that accepts the key from stdin and exits 0, and the value is an
+  SSH private key
+- **THEN** nothing is printed to stdout and the exit code is 0
 
 #### Scenario: skipped hand-off still prints
 
@@ -244,12 +297,13 @@ stderr note saying why. The best-effort contract of `--agent` is unchanged.
 
 ### Requirement: Protocol oracle and test doubles
 
-The agent tests SHALL generate throwaway keys in process, with no key
-fixtures on disk. Protocol fidelity SHALL come from the pinned `ssh-agent-lib`
-(server transport and an independent client), end-to-end coverage SHALL drive
-the daemon over a real unix socket through that client, and signature
-correctness SHALL be asserted by verifying each returned signature against
-the listed public key with `ssh-key`'s `Verifier` implementations.
+Unit tests SHALL generate throwaway keys in process. End-to-end tests SHALL
+use a fixture the oracle seals from a throwaway key, with no key plaintext
+committed. Protocol fidelity SHALL come from the pinned `ssh-agent-lib`,
+end-to-end coverage SHALL drive the daemon over a real unix socket through
+its client, and signature correctness SHALL be asserted by verifying each
+returned signature against the listed public key with `ssh-key`'s
+`Verifier` implementations.
 
 #### Scenario: end-to-end over a real socket via the library client
 
@@ -266,3 +320,21 @@ the listed public key with `ssh-key`'s `Verifier` implementations.
   (`SSH_AGENT_RSA_SHA2_512`)
 - **THEN** the returned signature verifies as `rsa-sha2-512`, and a flags-0
   (SHA-1 `ssh-rsa`) request yields failure instead of a signature
+
+### Requirement: Startup failure exit codes
+
+A missing passphrase path, a wrong keyring passphrase and an unreadable
+config SHALL exit 3, as the other keyring-reading subcommands do; a socket
+or server failure SHALL exit 4; an allowlisted ref that names no item SHALL
+exit 5.
+
+#### Scenario: wrong passphrase is an auth error
+
+- **WHEN** the daemon is started with a `--passphrase-env` variable holding
+  the wrong keyring passphrase
+- **THEN** the CLI exits 3 without creating a socket
+
+#### Scenario: no passphrase path is an auth error
+
+- **WHEN** the daemon is started off a TTY without `--passphrase-env`
+- **THEN** the CLI exits 3, naming the flag, without creating a socket
