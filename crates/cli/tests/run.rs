@@ -5,9 +5,12 @@
 //! with no references need no vault.
 
 use assert_cmd::Command;
+use cryptile_core::provider::Provider;
 use predicates::prelude::*;
 use std::fs;
 use std::path::Path;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The binary under test, run from `dir` so auto-discovery of `./.env` never
 /// picks up a file from the crate checkout.
@@ -1151,6 +1154,1032 @@ fn run_state_dir_override_honored() {
         .failure()
         .code(4)
         .stderr(predicate::str::contains("not logged in").not());
+}
+
+// --- wiremock end-to-end --------------------------------------------------
+//
+// In-process VW (wiremock + the shared crypto fixture), the CLI state seeded
+// by a real provider login exactly as export.rs does: no container, no live
+// server, no TTY.
+
+fn fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../vaultwarden/tests/wiremock_fixture.json"
+    ))
+    .unwrap()
+}
+
+const E2E_PASS_VAR: &str = "CRYPTILE_E2E_PASS";
+const E2E_PASS: &str = "run-e2e-keyring-pass";
+
+/// Refs are built through constants so no env-file line in this file can be
+/// mistaken for a real assignment by anything scanning test sources.
+const SMTP_PW_REF: &str = "vw://shared/smtp#password";
+const SMTP_NOTES_REF: &str = "vw://shared/smtp#notes";
+const LEASE_KEY_REF: &str = "vw://shared/lease-key";
+const MISSING_REF: &str = "vw://shared/no-such-item#password";
+const MISSING_FIELD_REF: &str = "vw://shared/smtp#no-such-field";
+const INTERPOLATED_REF: &str = "vw://${TARGET}#password";
+const OP_REF: &str = "op://Private/github";
+
+fn token_body(access: &str, refresh: &str, fx: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": 7200,
+        "key": fx["protected_user_key"],
+        "Kdf": 0,
+        "KdfIterations": fx["iterations"],
+    })
+}
+
+fn sync_body(fx: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "profile": {
+            "id": "u1",
+            "email": fx["email"],
+            "key": fx["protected_user_key"],
+            "privateKey": fx["protected_private_key"],
+            "organizations": [{
+                "id": fx["org"]["org_id"],
+                "key": fx["org_key"],
+            }],
+        },
+        "ciphers": [
+            {
+                "id": fx["org"]["id"],
+                "name": fx["org"]["name"],
+                "organizationId": fx["org"]["org_id"],
+                "collectionIds": [fx["org"]["collection"]],
+                "login": {"password": fx["org"]["password"]},
+                "notes": fx["org"]["notes"],
+            },
+            {
+                "id": fx["note"]["id"],
+                "name": fx["note"]["name"],
+                "organizationId": fx["org"]["org_id"],
+                "collectionIds": [fx["org"]["collection"]],
+                "notes": fx["note"]["notes"],
+                "type": 2,
+            },
+        ],
+    })
+}
+
+fn org_cipher(fx: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": fx["org"]["id"],
+        "name": fx["org"]["name"],
+        "organizationId": fx["org"]["org_id"],
+        "collectionIds": [fx["org"]["collection"]],
+        "login": {"password": fx["org"]["password"]},
+        "notes": fx["org"]["notes"],
+    })
+}
+
+fn collections_body(fx: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "data": [{
+            "id": fx["org"]["collection"],
+            "organizationId": fx["org"]["org_id"],
+            "name": fx["org"]["coll_name"],
+        }],
+        "object": "list",
+    })
+}
+
+async fn mount_prelogin(server: &MockServer, fx: &serde_json::Value) {
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "kdf": 0,
+            "kdfIterations": fx["iterations"],
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mount_token(server: &MockServer, body: serde_json::Value) {
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// Sync, collections and the warm-path single-cipher fetch, all keyed on the
+/// bearer the child session must carry.
+async fn mount_vw(server: &MockServer, fx: &serde_json::Value, bearer: &str) {
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("Authorization", format!("Bearer {bearer}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body(fx)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/collections"))
+        .and(header("Authorization", format!("Bearer {bearer}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(collections_body(fx)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/ciphers/{}",
+            fx["org"]["id"].as_str().unwrap()
+        )))
+        .and(header("Authorization", format!("Bearer {bearer}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(org_cipher(fx)))
+        .mount(server)
+        .await;
+}
+
+/// Real provider login + state seeding, no TTY. Returns the state dir and
+/// the login handle (so a test can age the session).
+async fn login_and_seed(
+    server: &MockServer,
+    fx: &serde_json::Value,
+    tmp: &Path,
+) -> (std::path::PathBuf, String) {
+    let provider = cryptile_vaultwarden::VaultwardenProvider::new(&server.uri()).unwrap();
+    let session = provider
+        .login(cryptile_core::LoginParams {
+            account: fx["email"].as_str().unwrap().into(),
+            secret: secrecy::SecretString::from(fx["password"].as_str().unwrap()),
+            second_factor: None,
+            pin_source: None,
+        })
+        .await
+        .unwrap();
+    let state = tmp.join("state");
+    seeded_state(&state, &server.uri(), &session.handle, E2E_PASS);
+    (state, session.handle)
+}
+
+/// Rewrite the sealed session as stale: a different access token expiring
+/// inside (or outside) the proactive-refresh margin.
+fn age_session(state: &Path, handle: &str, access: &str, expires_in_secs: i64) {
+    let mut value: serde_json::Value = serde_json::from_str(handle).unwrap();
+    value["access_token"] = serde_json::json!(access);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    value["expires_at"] = serde_json::json!(now + expires_in_secs);
+    let line =
+        cryptile_core::keyring::seal(&value.to_string(), &secrecy::SecretString::from(E2E_PASS))
+            .unwrap();
+    fs::write(state.join("keyring"), line).unwrap();
+}
+
+/// The CLI under test pointed at a seeded state dir, the passphrase in its
+/// environment, no TTY.
+fn run_e2e(state: &Path, dir: &Path) -> Command {
+    let mut cmd = run_in(dir);
+    cmd.env(E2E_PASS_VAR, E2E_PASS)
+        .env_remove("RUST_LOG")
+        .arg("--state-dir")
+        .arg(state);
+    cmd
+}
+
+fn e2e_stdout(assert: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&assert.get_output().stdout).into_owned()
+}
+
+fn e2e_stderr(assert: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&assert.get_output().stderr).into_owned()
+}
+
+/// Warm the sealed sync cache with an ordinary `get`, as a user would.
+fn warm_cache(state: &Path, dir: &Path) {
+    run_in(dir)
+        .env(E2E_PASS_VAR, E2E_PASS)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("get")
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .arg("--")
+        .arg(SMTP_PW_REF)
+        .assert()
+        .success();
+}
+
+async fn count_path(server: &MockServer, wanted: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == wanted)
+        .count()
+}
+
+async fn count_token_grants(server: &MockServer, grant: &str) -> usize {
+    let needle = format!("grant_type={grant}");
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/identity/connect/token")
+        .filter(|r| String::from_utf8_lossy(&r.body).contains(&needle))
+        .count()
+}
+
+async fn sync_bearers(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/sync")
+        .filter_map(|r| {
+            r.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn run_whole_value_reference_resolved() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(
+        got == want,
+        "the child must receive the resolved plaintext, not the reference"
+    );
+}
+
+#[tokio::test]
+async fn run_uppercase_scheme_reference_resolved() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let upper = SMTP_PW_REF.replacen("vw", "VW", 1);
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={upper}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want);
+}
+
+#[tokio::test]
+async fn run_interpolated_whole_value_reference_resolved() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let body = format!("TARGET=shared/smtp\nPASSWORD={INTERPOLATED_REF}\n");
+    let file = env_file(tmp.path(), "vars.env", &body);
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(
+        got == want,
+        "interpolation produces a whole-value reference, which resolves"
+    );
+}
+
+#[tokio::test]
+async fn run_shell_reference_wins_over_file_literal() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", "PASSWORD=literal-from-file\n");
+    let assert = run_e2e(&state, tmp.path())
+        .env("PASSWORD", SMTP_PW_REF)
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(
+        got == want,
+        "the inherited reference wins and resolves over the file literal"
+    );
+}
+
+#[tokio::test]
+async fn run_inherited_reference_resolved() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let assert = run_e2e(&state, tmp.path())
+        .env("PASSWORD", SMTP_PW_REF)
+        .arg("run")
+        .arg("--no-env-file")
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want);
+}
+
+#[tokio::test]
+async fn run_unlinked_known_scheme_is_exit_2() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("OP_REF={OP_REF}\n"));
+    let marker = tmp.path().join("started-marker");
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("no backend linked for 'op'"));
+    assert_never_started(&marker);
+}
+
+#[tokio::test]
+async fn run_two_fields_of_one_item_cost_one_cipher_fetch() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    warm_cache(&state, tmp.path());
+    let cipher_path = format!("/api/ciphers/{}", fx["org"]["id"].as_str().unwrap());
+    let sync_before = count_path(&server, "/api/sync").await;
+    let cipher_before = count_path(&server, &cipher_path).await;
+    let body = format!("PASSWORD={SMTP_PW_REF}\nNOTES={SMTP_NOTES_REF}\n");
+    let file = env_file(tmp.path(), "vars.env", &body);
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s' \"${PASSWORD-unset}\" \"${NOTES-unset}\"",
+        ])
+        .assert()
+        .success();
+    let password = fx["expect"]["org_item_password"].as_str().unwrap();
+    let notes = fx["expect"]["org_item_notes"].as_str().unwrap();
+    let got = e2e_stdout(&assert);
+    assert!(
+        got == format!("{password}|{notes}"),
+        "both fields of one item must resolve"
+    );
+    assert_eq!(
+        count_path(&server, &cipher_path).await,
+        cipher_before + 1,
+        "two fields of one item must cost ONE cipher fetch"
+    );
+    assert_eq!(
+        count_path(&server, "/api/sync").await,
+        sync_before,
+        "a warm cache must not trigger a full sync"
+    );
+}
+
+#[tokio::test]
+async fn run_explicit_field_honored() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("NOTES={SMTP_NOTES_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("NOTES")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_notes"].as_str().unwrap();
+    assert!(
+        got == want,
+        "an explicit #notes must be honoured as written"
+    );
+}
+
+#[tokio::test]
+async fn run_fragmentless_ref_walks_primary_chain() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("NOTES={LEASE_KEY_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("NOTES")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["note_notes"].as_str().unwrap();
+    assert!(
+        got == want,
+        "a fragment-less secure-note ref walks PRIMARY_FIELD_CHAIN to notes"
+    );
+}
+
+#[tokio::test]
+async fn run_proactively_refreshes_near_expiry_session() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("fresh-at", "rt2", &fx)).await;
+    mount_vw(&server, &fx, "fresh-at").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    // Expiry inside the 300-second margin, and a token no mock answers.
+    age_session(&state, &handle, "stale-at", 60);
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want);
+    let bearers = sync_bearers(&server).await;
+    assert_eq!(bearers.len(), 1, "one sync after the proactive refresh");
+    assert_eq!(
+        bearers[0], "Bearer fresh-at",
+        "the stale token must never reach a backend call"
+    );
+    assert_eq!(
+        count_token_grants(&server, "refresh_token").await,
+        1,
+        "exactly one proactive refresh"
+    );
+}
+
+#[tokio::test]
+async fn run_refreshes_once_on_auth_expired() {
+    use wiremock::matchers::body_string_contains;
+
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    // Login yields at-token; the refresh grant yields renewed-at.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_body(
+            "renewed-at",
+            "rt2",
+            &fx,
+        )))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(token_body("at-token", "rt-token", &fx)),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // First sync call gets a 401 (AuthExpired); the retry passes.
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("Authorization", "Bearer renewed-at"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body(&fx)))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/collections"))
+        .and(header("Authorization", "Bearer renewed-at"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(collections_body(&fx)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/ciphers/{}",
+            fx["org"]["id"].as_str().unwrap()
+        )))
+        .and(header("Authorization", "Bearer renewed-at"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(org_cipher(&fx)))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want);
+    assert_eq!(
+        count_path(&server, "/api/sync").await,
+        2,
+        "one failed call + exactly one retry"
+    );
+    assert_eq!(
+        count_token_grants(&server, "refresh_token").await,
+        1,
+        "one refresh, no loop"
+    );
+}
+
+#[tokio::test]
+async fn run_refresh_failure_is_exit_3_with_hint() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "grant_type=refresh_token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(token_body("at-token", "rt-token", &fx)),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    age_session(&state, &handle, "stale-at", 60);
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let marker = tmp.path().join("started-marker");
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(
+            predicate::str::contains("refresh failed")
+                .and(predicate::str::contains("cryptile login")),
+        );
+    assert_never_started(&marker);
+    assert!(
+        count_token_grants(&server, "refresh_token").await <= 2,
+        "the refresh failure must not loop"
+    );
+}
+
+#[tokio::test]
+async fn run_refresh_cache_forces_full_sync() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    warm_cache(&state, tmp.path());
+    let cipher_path = format!("/api/ciphers/{}", fx["org"]["id"].as_str().unwrap());
+    let sync_before = count_path(&server, "/api/sync").await;
+    let cipher_before = count_path(&server, &cipher_path).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--refresh-cache")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want);
+    assert_eq!(
+        count_path(&server, "/api/sync").await,
+        sync_before + 1,
+        "--refresh-cache deletes the cache, forcing a full sync"
+    );
+    assert_eq!(
+        count_path(&server, &cipher_path).await,
+        cipher_before,
+        "a forced refresh must not take the warm single-cipher path"
+    );
+    assert!(
+        state.join("cache").join("cipher-index").is_file(),
+        "the full sync must rewrite the cache"
+    );
+}
+
+#[tokio::test]
+async fn run_refreshed_session_is_persisted() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("fresh-at", "rt2", &fx)).await;
+    mount_vw(&server, &fx, "fresh-at").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    age_session(&state, &handle, "stale-at", 60);
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", "true"])
+        .assert()
+        .success();
+    let raw = fs::read_to_string(state.join("keyring")).unwrap();
+    let unsealed =
+        cryptile_core::keyring::open(&raw, &secrecy::SecretString::from(E2E_PASS)).unwrap();
+    let persisted: serde_json::Value = serde_json::from_str(&unsealed).unwrap();
+    assert!(
+        persisted["access_token"] == "fresh-at",
+        "the refreshed session must be re-sealed and persisted"
+    );
+    assert!(persisted["refresh_token"] == "rt2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_session_persist_failure_warns_and_proceeds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("fresh-at", "rt2", &fx)).await;
+    mount_vw(&server, &fx, "fresh-at").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    age_session(&state, &handle, "stale-at", 60);
+    // No write permission on the state dir: creating the keyring temp file
+    // fails, so re-sealing the refreshed session cannot persist.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want, "the run must proceed past the persist failure");
+    assert!(
+        e2e_stderr(&assert).contains("warn: could not re-seal refreshed session"),
+        "the persist failure must be a warning"
+    );
+}
+
+#[tokio::test]
+async fn run_fail_closed_no_partial_start() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let body = format!("A_PASSWORD={SMTP_PW_REF}\nB_MISSING={MISSING_REF}\n");
+    let file = env_file(tmp.path(), "vars.env", &body);
+    let marker = tmp.path().join("started-marker");
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .assert()
+        .failure()
+        .code(5)
+        .stderr(predicate::str::contains("no-such-item"));
+    assert_never_started(&marker);
+}
+
+#[tokio::test]
+async fn run_missing_item_is_exit_5() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={MISSING_REF}\n"));
+    let marker = tmp.path().join("started-marker");
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .assert()
+        .failure()
+        .code(5)
+        .stderr(predicate::str::contains("no-such-item"));
+    assert_never_started(&marker);
+}
+
+#[tokio::test]
+async fn run_missing_field_is_exit_5() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(
+        tmp.path(),
+        "vars.env",
+        &format!("PASSWORD={MISSING_FIELD_REF}\n"),
+    );
+    let marker = tmp.path().join("started-marker");
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .assert()
+        .failure()
+        .code(5)
+        .stderr(predicate::str::contains("no-such-field"));
+    assert_never_started(&marker);
+}
+
+#[tokio::test]
+async fn run_transport_failure_is_exit_4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let handle = r#"{"access_token":"t","user_key_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}"#;
+    seeded_state(&state, "http://127.0.0.1:1", handle, E2E_PASS);
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let marker = tmp.path().join("started-marker");
+    run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &marker_program(&marker)])
+        .assert()
+        .failure()
+        .code(4);
+    assert_never_started(&marker);
+}
+
+#[tokio::test]
+async fn run_passphrase_env_unseals_without_tty() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(tmp.path(), "vars.env", &format!("PASSWORD={SMTP_PW_REF}\n"));
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", &child_prints("PASSWORD")])
+        .assert()
+        .success();
+    let got = e2e_stdout(&assert);
+    let want = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(got == want);
+}
+
+#[tokio::test]
+async fn run_failure_stderr_carries_no_values() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    // A_PASSWORD resolves; B_MISSING aborts the batch; NOTE_TEXT earns a
+    // key-naming note during classification.
+    let body = format!(
+        "A_PASSWORD={SMTP_PW_REF}\nB_MISSING={MISSING_REF}\nNOTE_TEXT=see {SMTP_PW_REF} inside\n"
+    );
+    let file = env_file(tmp.path(), "vars.env", &body);
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", "true"])
+        .assert()
+        .failure()
+        .code(5);
+    let stderr = e2e_stderr(&assert);
+    assert!(stderr.contains("NOTE_TEXT"), "keys may be named");
+    assert!(stderr.contains("no-such-item"), "refs may be named");
+    let resolved = fx["expect"]["org_item_password"].as_str().unwrap();
+    assert!(
+        !stderr.contains(resolved),
+        "a failure diagnostic carried a resolved value"
+    );
+    assert!(
+        !stderr.contains(E2E_PASS),
+        "a failure diagnostic carried the passphrase"
+    );
+}
+
+#[tokio::test]
+async fn run_tracing_leaks_nothing() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(
+        tmp.path(),
+        "vars.env",
+        &format!("SMTP_SECRET={SMTP_PW_REF}\n"),
+    );
+    let assert = run_e2e(&state, tmp.path())
+        .env("RUST_LOG", "cryptile=trace")
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", "true"])
+        .assert()
+        .success();
+    let stderr = e2e_stderr(&assert);
+    let stdout = e2e_stdout(&assert);
+    assert!(
+        stderr.contains("cli_total") || stderr.contains("run{"),
+        "tracing must be wired under RUST_LOG"
+    );
+    let resolved = fx["expect"]["org_item_password"].as_str().unwrap();
+    for stream in [&stdout, &stderr] {
+        assert!(
+            !stream.contains(resolved),
+            "tracing leaked the resolved secret"
+        );
+        assert!(!stream.contains(E2E_PASS), "tracing leaked the passphrase");
+        assert!(
+            !stream.contains("SMTP_SECRET"),
+            "tracing leaked the env variable name of a resolved reference"
+        );
+    }
+}
+
+#[tokio::test]
+async fn run_tracing_silent_without_rust_log() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_prelogin(&server, &fx).await;
+    mount_token(&server, token_body("at-token", "rt-token", &fx)).await;
+    mount_vw(&server, &fx, "at-token").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _handle) = login_and_seed(&server, &fx, tmp.path()).await;
+    let file = env_file(
+        tmp.path(),
+        "vars.env",
+        &format!("SMTP_SECRET={SMTP_PW_REF}\n"),
+    );
+    let assert = run_e2e(&state, tmp.path())
+        .arg("run")
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--passphrase-env")
+        .arg(E2E_PASS_VAR)
+        .args(["--", "sh", "-c", "true"])
+        .assert()
+        .success();
+    let stderr = e2e_stderr(&assert);
+    assert_eq!(stderr, "", "no tracing without RUST_LOG: {stderr}");
 }
 
 // --- shared helpers -------------------------------------------------------
