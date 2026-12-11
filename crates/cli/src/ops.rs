@@ -183,11 +183,9 @@ async fn get_many_once(
     // One cipher fetch per distinct (scheme, locus): `get_secret` returns the
     // whole field bag, so further fields of one item are free.
     let mut distinct: Vec<&Ref> = Vec::new();
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for r in refs {
-        let seen = distinct
-            .iter()
-            .any(|d| d.scheme == r.scheme && d.locus == r.locus);
-        if !seen {
+        if seen.insert((r.scheme.as_str(), r.locus.as_str())) {
             distinct.push(r);
         }
     }

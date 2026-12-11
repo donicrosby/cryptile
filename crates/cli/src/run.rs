@@ -317,6 +317,24 @@ fn nul_key(env: &MergedEnv) -> Option<String> {
     })
 }
 
+/// Pair each reference's key with its resolved value. The count check makes
+/// the cross-module contract explicit: `get_many` promises one value per
+/// reference in input order, and a short list must fail closed rather than
+/// leave reference text in the child environment.
+fn pair_values(
+    references: &[(OsString, Ref)],
+    values: Vec<SecretString>,
+) -> Result<Vec<(OsString, SecretString)>, (usize, usize)> {
+    if references.len() != values.len() {
+        return Err((references.len(), values.len()));
+    }
+    Ok(references
+        .iter()
+        .map(|(key, _)| key.clone())
+        .zip(values)
+        .collect())
+}
+
 /// The final stage: NUL guard, child construction at `Command::env`, spawn and
 /// wait. Returns cryptile's exit code: 6 on a NUL value, 127 when the program
 /// cannot be started, the child's code otherwise (`128 + signal` on unix).
@@ -389,11 +407,11 @@ pub async fn run(state: &State, opts: Options) -> ExitCode {
                 Ok(vars) => {
                     eprintln!("{AUTO_DISCOVERED_NOTE}");
                     accumulated = vars;
+                    file_count = 1;
                 }
                 Err(error) if is_not_found(&error) => {}
                 Err(error) => return crate::die(error.to_string(), 2),
             }
-            file_count = 1;
         } else {
             match load_env_files(&opts.env_files, &inherited, excluded) {
                 Ok(vars) => accumulated = vars,
@@ -465,8 +483,19 @@ pub async fn run(state: &State, opts: Options) -> ExitCode {
             Err(error) => return crate::die_provider(error),
         };
         crate::reseal(state, &session, &passphrase, &handle_before);
-        for ((key, _), value) in references.iter().zip(values) {
-            merged.set_resolved(key, value);
+        let paired = match pair_values(&references, values) {
+            Ok(paired) => paired,
+            Err((expected, actual)) => {
+                return crate::die(
+                    format!(
+                        "{expected} references but {actual} resolved values; refusing to start"
+                    ),
+                    4,
+                )
+            }
+        };
+        for (key, value) in paired {
+            merged.set_resolved(&key, value);
         }
     }
 
@@ -507,5 +536,32 @@ mod tests {
         // guard must win and never start it.
         let code = start(&env, "sh", &["-c".to_string(), "exit 42".to_string()]);
         assert_eq!(code, 6, "a NUL in a resolved value is the export precedent");
+    }
+
+    #[test]
+    fn pairing_refuses_a_value_count_mismatch() {
+        let references = vec![
+            (
+                OsString::from("A"),
+                Ref::parse("vw://shared/smtp#password").expect("ref parses"),
+            ),
+            (
+                OsString::from("B"),
+                Ref::parse("vw://shared/smtp#notes").expect("ref parses"),
+            ),
+        ];
+        let mismatch = match pair_values(&references, vec![SecretString::from("one")]) {
+            Ok(_) => panic!("a short value list must be refused"),
+            Err(counts) => counts,
+        };
+        assert_eq!(mismatch, (2, 1), "both counts are reported");
+        let paired = pair_values(
+            &references,
+            vec![SecretString::from("one"), SecretString::from("two")],
+        )
+        .expect("equal lengths pair in order");
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].0, OsString::from("A"));
+        assert_eq!(paired[1].0, OsString::from("B"));
     }
 }

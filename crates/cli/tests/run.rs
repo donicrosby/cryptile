@@ -105,7 +105,8 @@ fn run_stdio_inherited_untouched() {
 fn run_passphrase_var_stripped_from_child() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cmd = run_in(tmp.path());
-    cmd.env("CRYPTILE_TEST_PASS", "shell-set-secret")
+    cmd.env("RUST_LOG", "cryptile=info")
+        .env("CRYPTILE_TEST_PASS", "shell-set-secret")
         .args([
             "run",
             "--passphrase-env",
@@ -117,7 +118,9 @@ fn run_passphrase_var_stripped_from_child() {
         ])
         .assert()
         .success()
-        .stdout("unset");
+        .stdout("unset")
+        // No env file exists here: the span counts loaded files only.
+        .stderr(predicate::str::contains("run{files=0"));
 }
 
 #[test]
@@ -1041,7 +1044,7 @@ fn run_passphrase_var_unset_is_exit_3() {
         .assert()
         .failure()
         .code(3)
-        .stderr(predicate::str::contains("is not set"));
+        .stderr(predicate::str::contains("is not set").and(predicate::str::contains(PASS_VAR)));
     assert_never_started(&marker);
 }
 
@@ -1131,9 +1134,9 @@ fn run_allow_passphrase_interpolation_permits_reference() {
         .assert()
         .success()
         .stdout("shell-pass-wins")
-        .stderr(predicate::str::contains(
-            "run: loaded ./.env (auto-discovered)",
-        ));
+        // Nothing besides the discovery note may print when the allowance is
+        // exercised: the flag on the command line is the record.
+        .stderr(predicate::eq("run: loaded ./.env (auto-discovered)\n"));
 }
 
 #[test]
