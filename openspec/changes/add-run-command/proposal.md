@@ -19,7 +19,8 @@ needs the same thing without leaving the CLI's typed, fail-closed contract.
 - Flags: repeatable `--env-file FILE` (later files win), `--no-env-file`
   (mutually exclusive with `--env-file`), auto-discovered `./.env` announced on
   stderr, `--no-inherit-env` (minimal child set, not a sandbox),
-  `--refresh-cache`, `--passphrase-env VAR`, global `--state-dir`.
+  `--refresh-cache`, `--passphrase-env VAR`, `--allow-passphrase-interpolation`
+  (opt-in, off by default), global `--state-dir`.
 - Env file grammar: the documented `op` env-file rules implemented in-house
   (std only), with deliberate deviations: optional `export ` prefix,
   case-sensitive keys, no `${VAR:-default}`. `$VAR`/`${VAR}` interpolation
@@ -40,7 +41,10 @@ needs the same thing without leaving the CLI's typed, fail-closed contract.
   cannot be started) and child-status propagation (the child's code;
   `128 + signal` on unix).
 - The passphrase variable named by `--passphrase-env` never reaches the child;
-  resolved values exist as `SecretString` until the `Command::env` boundary;
+  interpolating it is refused by default (exit 2) but permitted under
+  `--allow-passphrase-interpolation`, which still removes the named variable and
+  allows only a copy under another key; resolved values exist as `SecretString`
+  until the `Command::env` boundary;
   notes, errors and tracing carry keys, counts and refs, never values.
 
 ## Impact

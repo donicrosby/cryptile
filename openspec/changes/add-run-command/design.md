@@ -40,7 +40,10 @@ their program; direct exec keeps argv exactly what the user wrote.
 ### D2: The bootstrap credential never reaches the child
 
 The env var named by `--passphrase-env` is removed from the child's environment
-ALWAYS — whatever set it (shell, env file, both). No opt-out flag. Reason: the
+ALWAYS — whatever set it (shell, env file, both). The removal has no opt-out;
+the interpolation refusal (D21, D22) has one: `--allow-passphrase-interpolation`
+permits a copy of the passphrase under another key, never the named variable
+itself. Reason: the
 child is a consumer of resolved secrets, not of the bootstrap credential; a
 child holding the passphrase can re-unseal the whole keyring, which defeats the
 scoped-access model. Precedent: `bws` strips `BWS_ACCESS_TOKEN` from the child
@@ -213,7 +216,9 @@ it; refs and keys are not secret material (they already appear in CLI args).
 
 `run` accepts `--passphrase-env VAR` (TTY prompt otherwise, same refusal rules
 as `get`), `--refresh-cache` (same effect as on `get`: cache file deleted before
-the fetch), and the global `--state-dir`. `--` ends cryptile's own arguments;
+the fetch), and the global `--state-dir`. `--allow-passphrase-interpolation`
+is cryptile-specific: neither `op` nor `bws` documents an equivalent, and none
+is claimed. `--` ends cryptile's own arguments;
 everything after it is the program and its arguments, hyphens included; an
 empty program is exit 2. `--` is required: a program-looking argument before
 it is a usage error, because ownership of the remaining argv must be
@@ -304,7 +309,12 @@ variable named by `--passphrase-env` is excluded from that lookup view, shell
 and file alike — cryptile still reads the real variable from the process
 environment to unseal; a value interpolating it is refused (D22). The caller
 (`run.rs`) supplies the excluded name from `--passphrase-env` when it builds
-the lookup view for a file (D24). Overlay the inherited environment onto the
+the lookup view for a file (D24). Under `--allow-passphrase-interpolation`,
+`run.rs` instead passes `excluded: None` (the allowed path, D24), making the
+named variable an ordinary interpolation source; with `--no-inherit-env` it
+also adds the named variable's process-environment value to the lookup base so
+the substitution is not empty. The child-side strip is unchanged. Overlay the
+inherited environment onto the
 accumulated file map (inherited wins); classify
 the merged view; resolve references; strip the passphrase variable; build the
 child environment; spawn. A shadowed file value is parsed for well-formedness
@@ -316,10 +326,12 @@ Resolution happens after the merge, so `$VAR` never yields a resolved secret:
 it substitutes the variable's raw pre-resolution text. A value built from an
 interpolated reference is then either a whole-value reference (resolved) or an
 embedded one (literal + note). This keeps resolved secrets out of parser text
-entirely. The variable named by `--passphrase-env` is excluded from the
-interpolation lookup view (D21): a value that interpolates it — `$NAME` or
+entirely. By default the variable named by `--passphrase-env` is excluded from
+the interpolation lookup view (D21): a value that interpolates it — `$NAME` or
 `${NAME}` in an unquoted or double-quoted segment — is exit 2 naming the file,
-line and key, and the program never starts. Single-quoted text stays literal
+line and key, and the program never starts. `--allow-passphrase-interpolation`
+lifts that refusal for the named variable (D21); the child-side strip stays.
+Single-quoted text stays literal
 (nothing interpolates there). Reason: without the exclusion, a file line such
 as `EXFIL=${CRYPTILE_PASSPHRASE}` would substitute the real passphrase under
 another name before the by-name strip, and the child would receive it; in an
@@ -351,7 +363,8 @@ followed by a name start is literal. Single-quoted segments are copied verbatim.
   String>, excluded: Option<&str>)` — the pure entry unit tests use: UTF-8
   validation, BOM skip, NUL scan with line number, grammar, interpolation;
   duplicate keys last-wins. `excluded` is the variable name supplied by
-  `--passphrase-env`, `None` when the flag is absent; interpolation treats
+  `--passphrase-env`, `None` when the flag is absent or
+  `--allow-passphrase-interpolation` is set; interpolation treats
   that name as absent from every lookup source, shell and file alike, and a
   value interpolating it — `$NAME` or `${NAME}` in an unquoted or
   double-quoted segment — is an error raised by `parse_bytes` carrying
@@ -365,7 +378,9 @@ followed by a name start is literal. Single-quoted segments are copied verbatim.
   `ops::get`; `ensure_fresh` up front and ONE whole-batch refresh-and-retry on
   `AuthExpired`, then the re-login hint (D28).
 - `run.rs` owns discovery, merge, classification, resolution, child
-  construction and status propagation. `main.rs` adds `Command::Run` with the
+  construction and status propagation. Under `--allow-passphrase-interpolation`
+  it passes `excluded: None`; with `--no-inherit-env` it adds the named variable
+  to the lookup base (D21). `main.rs` adds `Command::Run` with the
   program vector as a clap positional `last = true, required = true,
   allow_hyphen_values = true, num_args = 1..` — `--` required, empty program
   rejected, both exit 2 via clap; `required = true` is what makes `run --` a
@@ -415,6 +430,7 @@ All on stderr; cryptile adds nothing to the child's stdout.
 - NUL in a resolved value: `error: value for <KEY> contains NUL; refusing to
   start` (exit 6)
 - spawn failure: `error: cannot start <program>: <io error>` (exit 127)
+- `--allow-passphrase-interpolation` help description (pinned; `--help` output, not a stderr diagnostic): `Allow the keyring passphrase variable to be interpolated into env-file values, handing the passphrase to the program under another key. Any env file, including an auto-discovered ./.env, can do this while the flag is set. The passphrase variable itself is still removed from the child. Off by default; without --passphrase-env this flag has no effect.`
 
 ### D28: Batch retry granularity
 
@@ -441,7 +457,10 @@ full — the egress enumeration extended to the `run` child environment, `run`
 added to the passphrase command list, every existing scenario carried
 verbatim — so the compiled foundation stays true once `run` lands. The
 capability's requirements live in `run-command`; the foundation delta only
-keeps foundation's two compiled statements true.
+keeps foundation's two compiled statements true. The opt-in flag (D2) permits a
+copy of the passphrase under another key, but that copy still egresses only at
+the child-environment boundary enumerated here; it adds no egress path and
+weakens neither foundation statement.
 
 ## Alternatives considered
 
@@ -474,7 +493,11 @@ keeps foundation's two compiled statements true.
   refuses it at parse time (exit 2) instead. The child is trusted code running
   as the same user — env is not a security boundary against the child itself
   (S1's same-user warning applies to every env-injection tool); the strip
-  itself stays by name (D2).
+  itself stays by name (D2). The default stays refuse because an auto-discovered
+  `./.env` is attacker-writable; `--allow-passphrase-interpolation` is the
+  explicit, deliberate opt-in for a user who wants the copy, and it never lifts
+  the by-name removal — the copy still egresses only at the child-environment
+  boundary, so the foundation redaction contract is unchanged (D29).
 - **Trimming values before classification**: rejected. Quoted whitespace is
   intentional per the grammar; trimming would silently resolve padded
   references the user quoted literally. Padded references get the embedded

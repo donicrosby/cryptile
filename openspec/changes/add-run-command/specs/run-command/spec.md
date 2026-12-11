@@ -338,6 +338,30 @@ Unquoted and double-quoted segments SHALL interpolate `$NAME`/`${NAME}` (NAME `[
 - **THEN** it is classified and resolved like any whole-value reference
 - **AND** proved by run_interpolated_whole_value_reference_resolved
 
+### Requirement: Passphrase interpolation opt-in flag
+
+`run` SHALL accept `--allow-passphrase-interpolation`, off by default. It lifts the default refusal: with it, the `--passphrase-env` variable SHALL be an ordinary interpolation source in any env file — explicit `--env-file` or auto-discovered `./.env` — in both inherit modes, joining the lookup view under `--no-inherit-env`. The variable SHALL still be removed from the child. Without `--passphrase-env` it SHALL have no effect and not be an error. Nothing extra SHALL print when exercised.
+
+#### Scenario: opt-in permits interpolating the passphrase variable
+- **WHEN** `--allow-passphrase-interpolation` and `--passphrase-env` are given and an env file value interpolates the named variable (the auto-discovered `./.env` holding `WRAP_PW=${CRYP...SE}`)
+- **THEN** the real value is substituted and the child receives it under `WRAP_PW`; the process-environment value wins over a same-name file variable
+- **AND** proved by run_allow_passphrase_interpolation_permits_reference
+
+#### Scenario: opt-in resolves the named variable in minimal mode
+- **WHEN** `--no-inherit-env` and `--allow-passphrase-interpolation` are given with `--passphrase-env` naming a set variable, and an env file value interpolates that variable
+- **THEN** the substitution is the shell's value for the variable, not the empty string
+- **AND** proved by run_allow_passphrase_interpolation_minimal_mode
+
+#### Scenario: opt-in without passphrase-env is a no-op
+- **WHEN** `--allow-passphrase-interpolation` is given without `--passphrase-env`
+- **THEN** `run` proceeds and the flag has no effect; it is not an error
+- **AND** proved by run_allow_passphrase_interpolation_without_passphrase_env_is_noop
+
+#### Scenario: help warns about the opt-in
+- **WHEN** `run --help` is printed
+- **THEN** the `--allow-passphrase-interpolation` description states it hands the keyring passphrase to the program under another key and that any env file, `./.env` included, can do so while the flag is set
+- **AND** proved by run_help_allow_passphrase_interpolation_warns
+
 ### Requirement: Environment precedence
 
 For each key the child environment SHALL take the inherited shell value when the key exists in the inherited environment, otherwise the env-file value; among env files the later file wins. Precedence SHALL apply before reference classification, so a shadowed env-file value is parsed but never resolved. References SHALL resolve wherever they appear in the merged environment, shell included.
@@ -364,7 +388,7 @@ For each key the child environment SHALL take the inherited shell value when the
 
 ### Requirement: Minimal child environment
 
-`--no-inherit-env` SHALL start the child from a minimal set drawn from the inherited environment instead of the full environment; the minimal set also replaces the inherited environment for interpolation lookup. Env-file variables and resolved references are added on top; the passphrase variable is still removed. It is not a sandbox, and the help text SHALL say so.
+`--no-inherit-env` SHALL start the child from a minimal set drawn from the inherited environment instead of the full environment; the minimal set also replaces the inherited environment for interpolation lookup. Under `--allow-passphrase-interpolation` the named variable joins that lookup view. Env-file variables and resolved references are added on top; the passphrase variable is still removed. It is not a sandbox, and the help text SHALL say so.
 
 #### Scenario: unix minimal set
 - **WHEN** `--no-inherit-env` is given on unix
@@ -564,7 +588,7 @@ Once the program starts, and unless cryptile itself is killed by a signal while 
 
 ### Requirement: Child-environment secret boundary
 
-Resolved values SHALL exist as `SecretString` until the `Command::env` boundary — the sole place `run` exposes them, adding one explicit egress boundary to the CLI's redaction contract. The env var named by `--passphrase-env` SHALL never reach the child, whatever set it. A NUL in a resolved value SHALL exit 6 before start.
+Resolved values SHALL exist as `SecretString` until the `Command::env` boundary — the sole place `run` exposes them, adding one explicit egress boundary to the CLI's redaction contract. The env var named by `--passphrase-env` SHALL never reach the child, whatever set it. A NUL in a resolved value SHALL exit 6 before start. With `--allow-passphrase-interpolation` the named variable is still removed from the child in both inherit modes; only a copy under another key can pass.
 
 #### Scenario: passphrase variable stripped, shell-set
 - **WHEN** the shell sets the variable named by `--passphrase-env`
@@ -575,6 +599,11 @@ Resolved values SHALL exist as `SecretString` until the `Command::env` boundary 
 - **WHEN** an env file also defines the passphrase variable
 - **THEN** it still never reaches the child
 - **AND** proved by run_file_set_passphrase_var_stripped
+
+#### Scenario: passphrase variable stripped even under the opt-in
+- **WHEN** `--allow-passphrase-interpolation` is given with `--passphrase-env` naming a set variable
+- **THEN** the child environment does not contain the named variable, in either inherit mode
+- **AND** proved by run_allow_passphrase_interpolation_still_strips_named_var
 
 #### Scenario: values redacted until the boundary
 - **WHEN** the merged environment holding resolved values is debug-formatted
