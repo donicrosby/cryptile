@@ -8,7 +8,7 @@
 
 use cryptile_core::provider::Provider;
 use cryptile_core::{
-    ExposeSecret, Namespace, Ref, Secret, SecretMeta, Session, PRIMARY_FIELD_CHAIN,
+    ExposeSecret, Namespace, Ref, Secret, SecretMeta, SecretString, Session, PRIMARY_FIELD_CHAIN,
 };
 
 const HINT: &str = "session expired and refresh failed; run `cryptile login` to re-establish";
@@ -126,6 +126,32 @@ async fn list_items_once(
     Ok((s, metas))
 }
 
+/// Field selection shared by `get` and `get_many`: an explicit `#field` is
+/// honoured as written; a fragment-less ref walks [`PRIMARY_FIELD_CHAIN`].
+fn select_field<'a>(
+    secret: &'a Secret,
+    r: &Ref,
+) -> Result<&'a SecretString, cryptile_core::ProviderError> {
+    let field = if r.field_explicit {
+        secret.field(&r.field)
+    } else {
+        // Fragment-less ref: the field bag's shape is the item type —
+        // walk the shared chain instead of assuming a password.
+        secret.primary_value()
+    };
+    field.ok_or_else(|| {
+        let wanted = if r.field_explicit {
+            r.field.clone()
+        } else {
+            format!("any of [{}]", PRIMARY_FIELD_CHAIN.join(", "))
+        };
+        cryptile_core::ProviderError::NotFound(format!(
+            "field '{}' not present on {}",
+            wanted, r.locus
+        ))
+    })
+}
+
 /// `cryptile get <ref>`: one field value. Returns the (possibly rotated)
 /// session alongside so the caller can re-seal it.
 pub async fn get(
@@ -145,25 +171,65 @@ pub async fn get(
             }
             Err(e) => return Err(e),
         };
-    let field = if r.field_explicit {
-        secret.field(&r.field)
-    } else {
-        // Fragment-less ref: the field bag's shape is the item type —
-        // walk the shared chain instead of assuming a password.
-        secret.primary_value()
-    }
-    .ok_or_else(|| {
-        let wanted = if r.field_explicit {
-            r.field.clone()
-        } else {
-            format!("any of [{}]", PRIMARY_FIELD_CHAIN.join(", "))
-        };
-        cryptile_core::ProviderError::NotFound(format!(
-            "field '{}' not present on {}",
-            wanted, r.locus
-        ))
-    })?;
+    let field = select_field(&secret, r)?;
     Ok((session, field.expose_secret().to_string()))
+}
+
+async fn get_many_once(
+    provider: &dyn Provider,
+    session: Session,
+    refs: &[Ref],
+) -> Result<(Session, Vec<SecretString>), cryptile_core::ProviderError> {
+    // One cipher fetch per distinct (scheme, locus): `get_secret` returns the
+    // whole field bag, so further fields of one item are free.
+    let mut distinct: Vec<&Ref> = Vec::new();
+    for r in refs {
+        let seen = distinct
+            .iter()
+            .any(|d| d.scheme == r.scheme && d.locus == r.locus);
+        if !seen {
+            distinct.push(r);
+        }
+    }
+    let mut fetched: std::collections::BTreeMap<(&str, &str), Secret> =
+        std::collections::BTreeMap::new();
+    for r in distinct {
+        let key = (r.scheme.as_str(), r.locus.as_str());
+        fetched.insert(key, provider.get_secret(&session, r).await?);
+    }
+    let mut values = Vec::with_capacity(refs.len());
+    for r in refs {
+        let secret = fetched
+            .get(&(r.scheme.as_str(), r.locus.as_str()))
+            .expect("every distinct (scheme, locus) was fetched above");
+        values.push(select_field(secret, r)?.clone());
+    }
+    Ok((session, values))
+}
+
+/// `cryptile run`: one field value per reference, in input order. Refresh
+/// semantics are `get`'s: proactive rotation inside the margin, ONE
+/// whole-batch refresh-and-retry on `AuthExpired`, then the re-login hint.
+pub async fn get_many(
+    provider: &dyn Provider,
+    session: Session,
+    refs: &[Ref],
+) -> Result<(Session, Vec<SecretString>), cryptile_core::ProviderError> {
+    let (session, values) =
+        match get_many_once(provider, ensure_fresh(provider, &session).await, refs).await {
+            Ok(v) => v,
+            Err(cryptile_core::ProviderError::AuthExpired) => {
+                let fresh = provider
+                    .refresh_session(&session)
+                    .await
+                    .map_err(|_| refresh_hint())?;
+                get_many_once(provider, fresh, refs)
+                    .await
+                    .map_err(map_retry)?
+            }
+            Err(e) => return Err(e),
+        };
+    Ok((session, values))
 }
 
 /// `cryptile list [namespace]`: namespace names, or item names in one.

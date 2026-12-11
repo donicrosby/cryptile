@@ -7,13 +7,14 @@
 //! passphrase-sealed in the keyring; tokens rotate silently on 401 (4.5).
 
 mod agent;
-#[cfg(test)]
 mod envfile;
 mod ops;
 mod registry;
+mod run;
 mod state;
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -97,6 +98,42 @@ enum Command {
     },
     /// Validate a reference and show how it parses
     Parse { r#ref: String },
+    /// Run a program with resolved secret references in its environment
+    ///
+    /// Loads env files (the explicit `--env-file` list, or `./.env` when
+    /// present), resolves whole-value references from the merged environment,
+    /// and starts the program with the result. `--` separates cryptile's own
+    /// flags from the program and its arguments.
+    Run {
+        /// Load variables from this env file (repeatable; later files win)
+        #[arg(long = "env-file", value_name = "FILE", conflicts_with = "no_env_file")]
+        env_file: Vec<PathBuf>,
+        /// Do not load any env file (disables ./.env discovery)
+        #[arg(long)]
+        no_env_file: bool,
+        /// Keep only a minimal set of inherited variables (PATH, HOME, ...);
+        /// this does not create a sandbox
+        #[arg(long)]
+        no_inherit_env: bool,
+        /// Read the keyring passphrase from this env var (agent contexts)
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Ignore the sync cache for this run (full sync, rewrite cache)
+        #[arg(long)]
+        refresh_cache: bool,
+        /// Allow the keyring passphrase variable to be interpolated into env-file values, handing the passphrase to the program under another key. Any env file, including an auto-discovered ./.env, can do this while the flag is set. The passphrase variable itself is still removed from the child. Off by default; without --passphrase-env this flag has no effect.
+        #[arg(long, verbatim_doc_comment)]
+        allow_passphrase_interpolation: bool,
+        /// The program and its arguments (requires `--` before the program)
+        #[arg(
+            last = true,
+            required = true,
+            allow_hyphen_values = true,
+            num_args = 1..,
+            value_name = "PROGRAM"
+        )]
+        program: Vec<String>,
+    },
     /// List registered backends
     Backends,
 }
@@ -429,6 +466,26 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => die_provider(e),
             }
+        }
+        Command::Run {
+            env_file,
+            no_env_file,
+            no_inherit_env,
+            passphrase_env,
+            refresh_cache,
+            allow_passphrase_interpolation,
+            program,
+        } => {
+            let opts = run::Options {
+                env_files: env_file,
+                no_env_file,
+                no_inherit_env,
+                refresh_cache,
+                passphrase_env,
+                allow_passphrase_interpolation,
+                program,
+            };
+            run::run(&state, opts).await
         }
         Command::List {
             namespace,
