@@ -25,6 +25,7 @@ enum Reason {
     Read(std::io::Error),
     InvalidUtf8,
     Nul,
+    InvalidName,
     MissingEquals,
 }
 
@@ -83,6 +84,15 @@ impl EnvFileError {
             reason: Reason::MissingEquals,
         }
     }
+
+    fn invalid_name(path: &Path, line: usize) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            line: Some(line),
+            key: None,
+            reason: Reason::InvalidName,
+        }
+    }
 }
 
 impl fmt::Display for EnvFileError {
@@ -93,12 +103,17 @@ impl fmt::Display for EnvFileError {
         }
         write!(f, ": ")?;
         match &self.reason {
-            Reason::OverCap { cap } => write!(f, "file exceeds the {cap}-byte cap"),
-            Reason::Read(error) => write!(f, "cannot read the file: {error}"),
-            Reason::InvalidUtf8 => write!(f, "contents are not valid UTF-8"),
-            Reason::Nul => write!(f, "contains a NUL byte"),
-            Reason::MissingEquals => write!(f, "expected '=' after the variable name"),
+            Reason::OverCap { cap } => write!(f, "file exceeds the {cap}-byte cap")?,
+            Reason::Read(error) => write!(f, "cannot read the file: {error}")?,
+            Reason::InvalidUtf8 => write!(f, "contents are not valid UTF-8")?,
+            Reason::Nul => write!(f, "contains a NUL byte")?,
+            Reason::InvalidName => write!(f, "invalid variable name")?,
+            Reason::MissingEquals => write!(f, "expected '=' after the variable name")?,
         }
+        if let Some(key) = &self.key {
+            write!(f, " (variable {key})")?;
+        }
+        Ok(())
     }
 }
 
@@ -124,6 +139,90 @@ pub fn load(
     parse_bytes(&bytes, path, base, excluded)
 }
 
+/// Cursor over the CRLF-normalized text: byte position plus 1-based line.
+struct Cursor<'a> {
+    src: &'a str,
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            line: 1,
+        }
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        if c == '\n' {
+            self.line += 1;
+        }
+        Some(c)
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.src[self.pos..].starts_with(prefix)
+    }
+
+    /// Skip spaces and tabs; returns whether anything was skipped.
+    fn skip_hspace(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(' ') | Some('\t')) {
+            self.bump();
+        }
+        self.pos != start
+    }
+
+    fn skip_to_eol(&mut self) {
+        while let Some(c) = self.peek() {
+            if c == '\n' {
+                break;
+            }
+            self.bump();
+        }
+    }
+
+    /// Take `[A-Za-z_][A-Za-z0-9_]*` at the cursor; empty when the next
+    /// character cannot start a name.
+    fn take_name(&mut self) -> &'a str {
+        let start = self.pos;
+        match self.peek() {
+            Some(c) if is_name_start(c) => {
+                self.bump();
+            }
+            _ => return "",
+        }
+        while let Some(c) = self.peek() {
+            if is_name_continue(c) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        &self.src[start..self.pos]
+    }
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_name_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// The pure parser: UTF-8 validation, BOM skip, NUL scan (with line), CRLF
 /// normalization, statements. No I/O.
 pub fn parse_bytes(
@@ -143,19 +242,70 @@ pub fn parse_bytes(
     } else {
         text.to_string()
     };
+    let mut cur = Cursor::new(&normalized);
     let mut vars = BTreeMap::new();
-    for (index, line) in normalized.split('\n').enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match line.split_once('=') {
-            Some((key, value)) => {
-                vars.insert(key.to_string(), value.to_string());
+    while !cur.eof() {
+        cur.skip_hspace();
+        match cur.peek() {
+            None => break,
+            Some('\n') => {
+                cur.bump();
+                continue;
             }
-            None => return Err(EnvFileError::missing_equals(origin, index + 1, None)),
+            Some('#') => {
+                cur.skip_to_eol();
+                continue;
+            }
+            _ => {}
         }
+        if cur.starts_with("export") {
+            let after_export = cur.src[cur.pos + "export".len()..].chars().next();
+            if matches!(after_export, Some(' ') | Some('\t')) {
+                for _ in 0.."export".len() {
+                    cur.bump();
+                }
+                cur.skip_hspace();
+            }
+        }
+        let line = cur.line;
+        let key = cur.take_name();
+        if key.is_empty() {
+            return Err(EnvFileError::invalid_name(origin, line));
+        }
+        cur.skip_hspace();
+        if cur.peek() != Some('=') {
+            return Err(EnvFileError::missing_equals(origin, line, Some(key)));
+        }
+        cur.bump();
+        let preceded_by_ws = cur.skip_hspace();
+        let value = parse_value(&mut cur, preceded_by_ws);
+        vars.insert(key.to_string(), value);
     }
     Ok(vars)
+}
+
+/// Scan one value: raw text to end of line, stopping at an inline comment
+/// (`#` preceded by whitespace); trailing whitespace of the value is trimmed.
+/// Quotes, escapes and interpolation arrive with the later rules.
+fn parse_value(cur: &mut Cursor<'_>, preceded_by_ws: bool) -> String {
+    let mut out = String::new();
+    let mut preceded = preceded_by_ws;
+    loop {
+        match cur.peek() {
+            None | Some('\n') => break,
+            Some('#') if preceded => {
+                cur.skip_to_eol();
+                break;
+            }
+            Some(c) => {
+                cur.bump();
+                out.push(c);
+                preceded = c == ' ' || c == '\t';
+            }
+        }
+    }
+    out.truncate(out.trim_end_matches([' ', '\t']).len());
+    out
 }
 
 #[cfg(test)]
@@ -254,5 +404,82 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("line 2"), "names the line: {msg}");
         assert!(msg.contains("NUL"), "names the rule: {msg}");
+    }
+
+    #[test]
+    fn parses_key_value() {
+        assert_eq!(
+            parse("KEY=VALUE\n").expect("a statement parses"),
+            map(&[("KEY", "VALUE")])
+        );
+    }
+
+    #[test]
+    fn trims_unquoted_whitespace() {
+        assert_eq!(
+            parse("  KEY   =   VALUE   \n").expect("whitespace around '=' is trimmed"),
+            map(&[("KEY", "VALUE")])
+        );
+    }
+
+    #[test]
+    fn skips_blank_lines() {
+        assert_eq!(
+            parse("\n   \n\t\nA=1\n").expect("blank lines are skipped"),
+            map(&[("A", "1")])
+        );
+    }
+
+    #[test]
+    fn skips_full_line_comments() {
+        assert_eq!(
+            parse("  # a comment\nA=1\n#another\n").expect("full-line comments are skipped"),
+            map(&[("A", "1")])
+        );
+    }
+
+    #[test]
+    fn strips_inline_comments() {
+        assert_eq!(
+            parse("A=value   # trailing comment\n").expect("inline comment stripped"),
+            map(&[("A", "value")])
+        );
+    }
+
+    #[test]
+    fn keeps_hash_without_preceding_whitespace() {
+        assert_eq!(
+            parse("A=va#lue\n").expect("a '#' without preceding whitespace is content"),
+            map(&[("A", "va#lue")])
+        );
+    }
+
+    #[test]
+    fn accepts_export_prefix() {
+        assert_eq!(
+            parse("export A=1\nexport\tB=2\n").expect("export prefix accepted"),
+            map(&[("A", "1"), ("B", "2")])
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_key_names() {
+        for text in ["1BAD=x\n", "BAD-NAME=x\n", "BAD NAME=x\n", "NO_EQUALS\n"] {
+            let err = parse(text).expect_err("a malformed statement is refused");
+            let msg = err.to_string();
+            assert!(msg.contains("line 1"), "names the line for {text:?}: {msg}");
+            assert!(
+                msg.contains("name") || msg.contains("'='"),
+                "names the rule for {text:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_sensitive_names() {
+        assert_eq!(
+            parse("FOO=1\nFoo=2\n").expect("names are case-sensitive"),
+            map(&[("FOO", "1"), ("Foo", "2")])
+        );
     }
 }
