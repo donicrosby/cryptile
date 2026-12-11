@@ -583,18 +583,20 @@ fn run_env_file_output_cap_is_per_file() {
     // Two explicit files each yield 600,030 bytes — under the cap on their
     // own, together 1,200,060: both load and run proceeds.
     let tmp = tempfile::tempdir().unwrap();
+    let value = "a".repeat(60_000);
     let mut first = String::new();
     for index in 1..=10 {
-        first.push_str(&format!("A{index:02}={}\n", "a".repeat(60_000)));
+        first.push_str(&format!("A{index:02}={value}\n"));
     }
     let mut second = String::new();
     for index in 1..=10 {
-        second.push_str(&format!("B{index:02}={}\n", "b".repeat(60_000)));
+        second.push_str(&format!("B{index:02}={value}\n"));
     }
     let first = env_file(tmp.path(), "first.env", &first);
     let second = env_file(tmp.path(), "second.env", &second);
-    assert!(10 * (3 + 60_000) <= CAP, "each file yields at most the cap");
-    assert!(10 * (3 + 60_000) * 2 > CAP, "together they exceed the cap");
+    let per_file = 10 * (3 + value.len());
+    assert!(per_file <= CAP, "each file yields at most the cap");
+    assert!(per_file * 2 > CAP, "together they exceed the cap");
     run_in(tmp.path())
         .arg("run")
         .arg("--env-file")
