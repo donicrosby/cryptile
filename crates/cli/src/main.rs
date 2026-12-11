@@ -77,7 +77,8 @@ enum Command {
         #[arg(long)]
         agent: bool,
         /// Suppress the stdout value print when the --agent hand-off
-        /// succeeded; prints with a stderr note otherwise. Requires --agent.
+        /// succeeded (ssh-add exited 0; the agent is not re-checked).
+        /// Prints with a stderr note otherwise. Requires --agent.
         #[arg(long)]
         no_print: bool,
     },
@@ -88,7 +89,8 @@ enum Command {
         /// no keys are exposed unless named)
         #[arg(long = "allow")]
         allow: Vec<String>,
-        /// Socket path (default: $XDG_RUNTIME_DIR/cryptile-agent.sock)
+        /// Socket path, absolute (default: cryptile-agent.sock under
+        /// $XDG_RUNTIME_DIR, else under the system temp directory)
         #[arg(long)]
         socket: Option<String>,
         /// Read the keyring passphrase from this env var (agent contexts)
@@ -535,6 +537,7 @@ async fn main() -> ExitCode {
         } => match agentd::run(&state, &allow, socket, passphrase_env).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(agentd::StartError::Usage(msg)) => die(msg, 2),
+            Err(agentd::StartError::State(msg)) => die(msg, 3),
             Err(agentd::StartError::Provider(e)) => die_provider(e),
             Err(agentd::StartError::Fatal(msg)) => die(msg, 4),
         },

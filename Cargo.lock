@@ -713,6 +713,7 @@ dependencies = [
  "clap",
  "cryptile-core",
  "cryptile-vaultwarden",
+ "libc",
  "predicates",
  "rpassword 7.5.5",
  "rsa",

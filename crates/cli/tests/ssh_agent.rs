@@ -345,11 +345,12 @@ async fn get_agent_no_print_suppresses_stdout_on_successful_handoff() {
     // Hand-off happened…
     let captured = std::fs::read_to_string(&capture).unwrap();
     assert_eq!(sha256_hex(captured.trim()), expected_digest);
-    // …and stdout carries no key material.
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    // …and nothing at all is printed to stdout: not the key, not a note.
+    let stdout = assert.get_output().stdout.clone();
     assert!(
-        !stdout.contains("PRIVATE KEY") && !is_key_with_digest(&stdout, &expected_digest),
-        "quiet mode must not print the key: {stdout}"
+        stdout.is_empty(),
+        "quiet mode must print nothing to stdout, got: {:?}",
+        String::from_utf8_lossy(&stdout)
     );
 }
 
@@ -383,10 +384,17 @@ async fn get_agent_no_print_prints_when_handoff_skipped() {
     let out = assert.get_output();
     let stdout = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(is_key_with_digest(&stdout, &expected_digest));
+    // One stderr line, and it is the note.
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut lines = stderr.lines();
+    let first = lines.next().unwrap_or_default();
     assert!(
-        stderr.contains("note:"),
+        first.starts_with("note:"),
         "skipped hand-off must explain itself on stderr: {stderr}"
+    );
+    assert!(
+        lines.next().is_none(),
+        "the note is one line, nothing else: {stderr}"
     );
 }
 
@@ -412,5 +420,8 @@ async fn get_no_print_without_agent_flag_is_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "bare --no-print is exit 2");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--agent"), "{stderr}");
+    assert!(
+        stderr.contains("--agent") && stderr.contains("--no-print"),
+        "usage error names both flags: {stderr}"
+    );
 }
