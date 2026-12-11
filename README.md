@@ -122,9 +122,12 @@ disables discovery and conflicts with `--env-file`.
 
 Env files are read through a 1 MiB cap whatever their type — a FIFO,
 `/dev/stdin` or process substitution (`--env-file <(sops -d prod.env)`) works
-like a regular file. Content must be valid UTF-8 with no NUL byte. A `./.env`
-that is a FIFO makes `run` wait at open until a writer appears. Env files get
-no permission or ownership check — they hold references, not secrets.
+like a regular file. Content must be valid UTF-8 with no NUL byte. Each file's
+expanded output is capped at 1 MiB too — the keys and interpolated values it
+defines, summed while it is parsed; past that is exit 2 naming the path and
+the line. A `./.env` that is a FIFO makes `run` wait at open until a writer
+appears. Env files get no permission or ownership check — they hold
+references, not secrets.
 
 The grammar follows 1Password's documented `op run` env-file rules:
 `KEY=VALUE`, an optional leading `export `, blank lines and `#` comments,
