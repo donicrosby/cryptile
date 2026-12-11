@@ -7,6 +7,7 @@
 //! passphrase-sealed in the keyring; tokens rotate silently on 401 (4.5).
 
 mod agent;
+mod agentd;
 mod envfile;
 mod ops;
 mod registry;
@@ -75,6 +76,24 @@ enum Command {
         /// SSH private key (best effort; never fails the fetch)
         #[arg(long)]
         agent: bool,
+        /// Suppress the stdout value print when the --agent hand-off
+        /// succeeded; prints with a stderr note otherwise. Requires --agent.
+        #[arg(long)]
+        no_print: bool,
+    },
+    /// Serve vault SSH keys over the ssh-agent protocol (daemon)
+    Agent {
+        /// Vault ref to expose for signing, e.g.
+        /// 'vw://shared/Deploy Key#private_key' (repeatable; mandatory —
+        /// no keys are exposed unless named)
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Socket path (default: $XDG_RUNTIME_DIR/cryptile-agent.sock)
+        #[arg(long)]
+        socket: Option<String>,
+        /// Read the keyring passphrase from this env var (agent contexts)
+        #[arg(long)]
+        passphrase_env: Option<String>,
     },
     /// List namespaces, or items in one namespace (metadata only)
     List {
@@ -435,7 +454,16 @@ async fn main() -> ExitCode {
             passphrase_env,
             refresh_cache,
             agent: add_to_agent,
+            no_print,
         } => {
+            if no_print && !add_to_agent {
+                return die(
+                    "--no-print requires --agent (a secrets CLI must not have a \
+                     silent fetch mode)"
+                        .into(),
+                    2,
+                );
+            }
             let r = match Ref::parse(&r#ref) {
                 Ok(r) => r,
                 Err(e) => return die(format!("{e}"), 2),
@@ -458,10 +486,21 @@ async fn main() -> ExitCode {
             match ops::get(provider.as_ref(), session, &r).await {
                 Ok((sess, value)) => {
                     reseal(&state, &sess, &passphrase, &handle_before);
+                    let mut handed_off = false;
                     if add_to_agent {
-                        // Refusal is not fatal: the fetched value still
-                        // prints below regardless of the agent's mood.
-                        let _ = agent::add_to_agent(&value, &item_label);
+                        // Refusal is not fatal: see the --no-print branch
+                        // below for how a skip surfaces.
+                        handed_off = agent::add_to_agent(&value, &item_label).unwrap_or(false);
+                    }
+                    if no_print && handed_off {
+                        // Key lives in the agent now; stdout stays clean.
+                        return ExitCode::SUCCESS;
+                    }
+                    if no_print {
+                        eprintln!(
+                            "note: --no-print set but the agent hand-off did not \
+                             succeed; printing the value"
+                        );
                     }
                     println!("{value}");
                     ExitCode::SUCCESS
@@ -489,6 +528,16 @@ async fn main() -> ExitCode {
             };
             run::run(&state, opts).await
         }
+        Command::Agent {
+            allow,
+            socket,
+            passphrase_env,
+        } => match agentd::run(&state, &allow, socket, passphrase_env).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(agentd::StartError::Usage(msg)) => die(msg, 2),
+            Err(agentd::StartError::Provider(e)) => die_provider(e),
+            Err(agentd::StartError::Fatal(msg)) => die(msg, 4),
+        },
         Command::List {
             namespace,
             passphrase_env,

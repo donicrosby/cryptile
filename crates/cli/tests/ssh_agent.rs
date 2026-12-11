@@ -285,3 +285,108 @@ async fn get_agent_flag_never_pipes_non_key_values() {
     assert!(stdout.contains(expected));
     assert!(!capture.exists(), "non-key value must never reach ssh-add");
 }
+
+#[tokio::test]
+async fn get_agent_no_print_suppresses_stdout_on_successful_handoff() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_vw(&server, &fx).await;
+    let (_state_tmp, dir) = seed_state(&server, &fx).await;
+
+    let capture =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ssh-agent-capture-noprint");
+    let _ = std::fs::remove_file(&capture);
+    let shim_dir = install_shim(&capture, "noprint");
+
+    let ssh_name = "bootstrap-node";
+    let expected = fx["expect"]["sshkey_private_key"].as_str().unwrap();
+
+    let assert = Command::cargo_bin("cryptile")
+        .unwrap()
+        .env("SSH_AUTH_SOCK", "/tmp/cryptile-test-agent.sock")
+        .env("CRYPTILE_PASSPHRASE", "keyring-pass")
+        .env("PATH", path_with_shim(&shim_dir))
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("get")
+        .arg("--passphrase-env")
+        .arg("CRYPTILE_PASSPHRASE")
+        .arg("--agent")
+        .arg("--no-print")
+        .arg("--")
+        .arg(format!("vw://shared/{ssh_name}#private_key"))
+        .assert()
+        .success();
+
+    // Hand-off happened…
+    let captured = std::fs::read_to_string(&capture).unwrap();
+    assert_eq!(captured.trim(), expected.trim());
+    // …and stdout carries no key material.
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    assert!(
+        !stdout.contains(expected.trim_end()),
+        "quiet mode must not print the key: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn get_agent_no_print_prints_when_handoff_skipped() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_vw(&server, &fx).await;
+    let (_state_tmp, dir) = seed_state(&server, &fx).await;
+
+    let ssh_name = "bootstrap-node";
+    let expected = fx["expect"]["sshkey_private_key"].as_str().unwrap();
+
+    let assert = Command::cargo_bin("cryptile")
+        .unwrap()
+        .env_remove("SSH_AUTH_SOCK")
+        .env("CRYPTILE_PASSPHRASE", "keyring-pass")
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("get")
+        .arg("--passphrase-env")
+        .arg("CRYPTILE_PASSPHRASE")
+        .arg("--agent")
+        .arg("--no-print")
+        .arg("--")
+        .arg(format!("vw://shared/{ssh_name}#private_key"))
+        .assert()
+        .success();
+
+    // No agent: value still prints, with a stderr note naming why.
+    let out = assert.get_output();
+    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(stdout.contains(expected.trim_end()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("note:"),
+        "skipped hand-off must explain itself on stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn get_no_print_without_agent_flag_is_usage_error() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_vw(&server, &fx).await;
+    let (_state_tmp, dir) = seed_state(&server, &fx).await;
+
+    let out = Command::cargo_bin("cryptile")
+        .unwrap()
+        .env("CRYPTILE_PASSPHRASE", "keyring-pass")
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("get")
+        .arg("--passphrase-env")
+        .arg("CRYPTILE_PASSPHRASE")
+        .arg("--no-print")
+        .arg("--")
+        .arg("vw://shared/bootstrap-node#private_key")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "bare --no-print is exit 2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--agent"), "{stderr}");
+}
