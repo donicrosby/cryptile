@@ -45,11 +45,14 @@
       cargo test -p cryptile-vaultwarden`.
 - [x] 7. README: the daemon (usage, socket path, security posture, exit
       codes) and `get --no-print`.
-- [ ] 8. Full gate suite on the final tip: fmt, clippy with all features, the
+- [x] 8. Full gate suite on the final tip: fmt, clippy with all features, the
       three test legs, the fidoh-pcsc leg, the release build with no pcsclite,
-      cargo deny, strict spec validation.
-- [ ] 9. Commit (conventional), land through a pull request with CI green on
-      the exact head, archive the change.
+      cargo deny, strict spec validation. Passed on the landed head: 1106
+      tests across the four legs, none failed.
+- [x] 9. Commit (conventional), land through a pull request with CI green on
+      the exact head, archive the change. Pull request #23, CI green on its
+      head, `main` fast-forwarded to that same commit; archived with the
+      commit that ticks this task.
 - Not tasks, outside this change: a live-harness signing round trip through a
   real `ssh` client against the harness server (it needs the live harness),
   and deployment of the binary.

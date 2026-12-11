@@ -122,27 +122,27 @@ NUL refused, and renames reported to stderr.
 ### Requirement: Non-interactive keyring passphrase
 
 The CLI SHALL support `--passphrase-env VAR` on `get`, `list`, `export`,
-`login` and `run` to read the keyring passphrase from an environment variable
-for non-TTY contexts, and SHALL fail with a remediation hint when neither
-that flag nor a TTY is available, never reading stdin blindly. The live
-integration harness SHALL exercise this env-var path end-to-end against a
+`login`, `run` and `agent` to read the keyring passphrase from an environment
+variable for non-TTY contexts, and SHALL fail with a remediation hint when
+neither that flag nor a TTY is available, never reading stdin blindly. The
+live integration harness SHALL exercise this env-var path end-to-end against a
 live Vaultwarden.
 
 #### Scenario: agent bootstrap
 
-- WHEN `--passphrase-env CRYPTILE_PASSPHRASE` is given and the var is set
-- THEN the keyring unseals without any TTY prompt
+- **WHEN** `--passphrase-env CRYPTILE_PASSPHRASE` is given and the var is set
+- **THEN** the keyring unseals without any TTY prompt
 
 #### Scenario: no passphrase path
 
-- WHEN no `--passphrase-env` is given and stdin is not a TTY
-- THEN the command fails with a remediation hint and nonzero exit
+- **WHEN** no `--passphrase-env` is given and stdin is not a TTY
+- **THEN** the command fails with a remediation hint and nonzero exit
 
 #### Scenario: live proof of the env-var path
 
-- WHEN the live integration harness runs `export --passphrase-env` against a
+- **WHEN** the live integration harness runs `export --passphrase-env` against a
   live Vaultwarden
-- THEN the unseal succeeds using only the environment variable
+- **THEN** the unseal succeeds using only the environment variable
 
 ### Requirement: Structural redaction
 
@@ -448,3 +448,28 @@ standard input) when and only when the value is an SSH private key.
 - WHEN the agent is absent, unreachable, or refuses the key
 - THEN the fetch still succeeds with its normal exit code and the value
   still prints, with at most a one-line stderr note
+
+### Requirement: Namespace list persists the sync cache
+
+The Vaultwarden backend's namespace listing (a bare `cryptile list`) SHALL perform a full
+sync and SHALL write the sealed sync cache from that sync, exactly as the other full-sync
+paths do, so that a following secret fetch resolves from a warm cache. The cache write SHALL
+be best effort: a write that fails SHALL NOT fail the listing.
+
+#### Scenario: a lone list leaves a warm cache
+
+- **WHEN** `cryptile list` completes against a state directory that holds no sync cache
+- **THEN** the sealed cache file exists under the state directory afterwards
+- **AND** a following `get` for a listed namespace's secret resolves with one targeted
+  cipher request and no second full sync
+
+#### Scenario: listing a namespace still writes the cache
+
+- **WHEN** `cryptile list <namespace>` completes against a state directory that holds no
+  sync cache
+- **THEN** the sealed cache file exists under the state directory afterwards
+
+#### Scenario: an unwritable cache does not fail the listing
+
+- **WHEN** the sync cache cannot be written
+- **THEN** the listing still returns every namespace and exits 0
