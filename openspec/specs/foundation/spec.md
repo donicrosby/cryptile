@@ -122,7 +122,7 @@ NUL refused, and renames reported to stderr.
 ### Requirement: Non-interactive keyring passphrase
 
 The CLI SHALL support `--passphrase-env VAR` on `get`, `list`, `export`,
-and `login` to read the keyring passphrase from an environment variable
+`login` and `run` to read the keyring passphrase from an environment variable
 for non-TTY contexts, and SHALL fail with a remediation hint when neither
 that flag nor a TTY is available, never reading stdin blindly. The live
 integration harness SHALL exercise this env-var path end-to-end against a
@@ -149,8 +149,10 @@ live Vaultwarden.
 The system SHALL redact secret values in all log output, debug formatting,
 and error messages. Secret values SHALL carry no `Display` implementation;
 their `Debug` output SHALL show a placeholder. Raw values SHALL leave the
-process only at the explicit stdout output boundary of `get` and `export`,
-and there SHALL be no flag or configuration that weakens this boundary.
+process only at explicit output boundaries: the stdout output boundary of
+`get` and `export`, and, for `run`, the child process environment assembled
+at the `Command::env` call. There SHALL be no flag or configuration that
+weakens these boundaries.
 
 #### Scenario: redaction by default
 
@@ -163,6 +165,12 @@ and there SHALL be no flag or configuration that weakens this boundary.
   secret value
 - THEN no such code path compiles, because the value type exposes no
   Display and requires an explicit expose call
+
+#### Scenario: run egress only through the child environment
+
+- WHEN `run` starts a program with resolved references
+- THEN their values leave the process only through the child environment,
+  never through a log, note or error message
 
 ### Requirement: Live integration harness
 
