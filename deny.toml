@@ -24,6 +24,19 @@ ignore = [
   # same-machine attacker already defeats a secrets CLI's threat model.
   # Revisit when fidoh-core bumps its p256 pin AND cuts a tag past v0.1.0.
   "RUSTSEC-2026-0387",
+  # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar multiplication): the
+  # patched line is curve25519-dalek >=5.1.0, reachable only through
+  # ssh-key 0.7 -> ed25519-dalek 3. The newest ssh-agent-lib (0.6.0) requires
+  # ssh-key ^0.6, so no compatible fixed generation exists; lifting this means
+  # replacing ssh-agent-lib. Accepted for a scoped reason: the faulty backend
+  # is compiled only under cfg(nightly), which curve25519-dalek's build script
+  # sets solely for a nightly compiler (every AVX-512 path is
+  # cfg(all(backend = "simd", nightly))), and the release and CI toolchains are
+  # stable — the code is absent from the binary. Even where compiled, the
+  # ssh-agent daemon only signs with the user's own keys and never verifies,
+  # which is the operation that multiplies attacker-chosen points.
+  # Revisit when ssh-agent-lib ships a release on ssh-key 0.7.
+  "RUSTSEC-2026-0620",
 ]
 
 [licenses]

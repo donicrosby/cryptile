@@ -93,6 +93,30 @@ async fn mount_vw(server: &MockServer, fx: &serde_json::Value) {
         .await;
 }
 
+/// SHA-256 hex of `s`. The fixture never carries the private key's
+/// plaintext: tests compare this digest of the exact bytes instead.
+fn sha256_hex(s: &str) -> String {
+    ssh_key::HashAlg::Sha256
+        .digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The digest of the fixture's SSH private key plaintext.
+fn key_digest(fx: &serde_json::Value) -> String {
+    fx["expect"]["sshkey_private_key_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// True when `stdout` is exactly the key's plaintext (plus any trailing
+/// newline, which `println!` adds).
+fn is_key_with_digest(stdout: &str, digest: &str) -> bool {
+    sha256_hex(stdout.trim_end()) == digest
+}
+
 /// Install a fake `ssh-add` that dumps stdin into the baked capture path and
 /// exits 0. Lives under `CARGO_TARGET_TMPDIR`: the sandbox (and some CI
 /// images) mount /tmp noexec, and the shim must be executable. `variant`
@@ -173,7 +197,7 @@ async fn get_agent_flag_pipes_ssh_key_to_ssh_add() {
     let shim_dir = install_shim(&capture, "pipes");
 
     let ssh_name = "bootstrap-node"; // fixture's plaintext sshkey item name
-    let expected = fx["expect"]["sshkey_private_key"].as_str().unwrap();
+    let expected_digest = key_digest(&fx);
 
     let assert = Command::cargo_bin("cryptile")
         .unwrap()
@@ -195,8 +219,8 @@ async fn get_agent_flag_pipes_ssh_key_to_ssh_add() {
     // The key reached the agent shim byte-for-byte.
     let captured = std::fs::read_to_string(&capture).unwrap();
     assert_eq!(
-        captured.trim(),
-        expected.trim(),
+        sha256_hex(captured.trim()),
+        expected_digest,
         "shim must capture the key"
     );
 
@@ -204,7 +228,7 @@ async fn get_agent_flag_pipes_ssh_key_to_ssh_add() {
     // changed this, but prove the happy path prints too).
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
     assert!(
-        stdout.contains(expected.trim_end()),
+        is_key_with_digest(&stdout, &expected_digest),
         "value must still print on stdout:\n{stdout}"
     );
     // The courtesy note goes to stderr, never stdout.
@@ -222,7 +246,7 @@ async fn get_agent_flag_without_agent_degrades_silently() {
     let (_state_tmp, dir) = seed_state(&server, &fx).await;
 
     let ssh_name = "bootstrap-node"; // fixture's plaintext sshkey item name
-    let expected = fx["expect"]["sshkey_private_key"].as_str().unwrap();
+    let expected_digest = key_digest(&fx);
 
     let assert = Command::cargo_bin("cryptile")
         .unwrap()
@@ -242,7 +266,7 @@ async fn get_agent_flag_without_agent_degrades_silently() {
     // Fetch succeeded, value intact, no agent noise anywhere.
     let out = assert.get_output();
     let stdout = String::from_utf8(out.stdout.clone()).unwrap();
-    assert!(stdout.contains(expected.trim_end()));
+    assert!(is_key_with_digest(&stdout, &expected_digest));
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("ssh-agent"),
         "no-agent skip must be silent"
@@ -299,7 +323,7 @@ async fn get_agent_no_print_suppresses_stdout_on_successful_handoff() {
     let shim_dir = install_shim(&capture, "noprint");
 
     let ssh_name = "bootstrap-node";
-    let expected = fx["expect"]["sshkey_private_key"].as_str().unwrap();
+    let expected_digest = key_digest(&fx);
 
     let assert = Command::cargo_bin("cryptile")
         .unwrap()
@@ -320,11 +344,11 @@ async fn get_agent_no_print_suppresses_stdout_on_successful_handoff() {
 
     // Hand-off happened…
     let captured = std::fs::read_to_string(&capture).unwrap();
-    assert_eq!(captured.trim(), expected.trim());
+    assert_eq!(sha256_hex(captured.trim()), expected_digest);
     // …and stdout carries no key material.
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
     assert!(
-        !stdout.contains(expected.trim_end()),
+        !stdout.contains("PRIVATE KEY") && !is_key_with_digest(&stdout, &expected_digest),
         "quiet mode must not print the key: {stdout}"
     );
 }
@@ -337,7 +361,7 @@ async fn get_agent_no_print_prints_when_handoff_skipped() {
     let (_state_tmp, dir) = seed_state(&server, &fx).await;
 
     let ssh_name = "bootstrap-node";
-    let expected = fx["expect"]["sshkey_private_key"].as_str().unwrap();
+    let expected_digest = key_digest(&fx);
 
     let assert = Command::cargo_bin("cryptile")
         .unwrap()
@@ -358,7 +382,7 @@ async fn get_agent_no_print_prints_when_handoff_skipped() {
     // No agent: value still prints, with a stderr note naming why.
     let out = assert.get_output();
     let stdout = String::from_utf8(out.stdout.clone()).unwrap();
-    assert!(stdout.contains(expected.trim_end()));
+    assert!(is_key_with_digest(&stdout, &expected_digest));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("note:"),

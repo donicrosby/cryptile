@@ -84,7 +84,38 @@ cryptile get vw://shared/Deploy Key#private_key --agent
 look like SSH private keys are offered; passwords and other fields are
 never piped anywhere. Best effort by design: no agent, a dead socket, or
 a refusal never fails the fetch — the value still prints, with at most a
-one-line stderr note.
+one-line stderr note. `--no-print` (only valid with `--agent`) keeps the
+value off stdout when the hand-off succeeded; when it was skipped, the value
+still prints, with a stderr note saying why.
+
+## SSH agent daemon (agent)
+
+```sh
+cryptile agent --allow 'vw://shared/Deploy Key#private_key' --socket ~/vault-agent.sock &
+export SSH_AUTH_SOCK=~/vault-agent.sock
+ssh -T git@example.com
+```
+
+`agent` is the agent: a long-lived process that serves the ssh-agent
+protocol on a local unix socket, so `ssh`, `git`, `rsync` and `sftp` can sign
+with vault keys. It exposes exactly the refs named with `--allow`
+(repeatable) and nothing else; with no `--allow` it exits 2 without touching
+the network. Every allowlisted ref must resolve, decrypt and parse as an
+unencrypted OpenSSH private key before the socket is created, otherwise the
+daemon exits nonzero naming the ref, never the key.
+
+- Keys are decrypted once at startup and held in memory. The vault session is
+  dropped before serving, so the daemon makes no vault request and holds no
+  token while it runs; rotate a key by restarting.
+- The socket is created with mode 0600 at `--socket PATH`, or at
+  `$XDG_RUNTIME_DIR/cryptile-agent.sock` (the system temp directory when that
+  variable is unset). A socket that already accepts connections is never
+  stolen; a dead one is replaced. SIGINT or SIGTERM removes the socket.
+- Signatures: `ssh-ed25519`, `ecdsa-sha2-nistp256`, `rsa-sha2-256`,
+  `rsa-sha2-512`. SHA-1 `ssh-rsa` is refused, and so is an RSA key under
+  2048 bits.
+- Nothing is written to stdout. One stderr line names the socket and the key
+  count at startup.
 
 ## Running programs with secrets (run)
 

@@ -8,6 +8,7 @@
 use cryptile_core::provider::{LoginParams, Provider, ProviderError, SecondFactor};
 use cryptile_core::{ExposeSecret, Ref, SecretString};
 use serde_json::json;
+use sha2::Digest as _;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -275,12 +276,22 @@ async fn full_login_sync_get_roundtrip() {
         fx["expect"]["identity_passport_number"].as_str().unwrap()
     );
 
-    // ssh key: private key + public key + fingerprint
+    // ssh key: the private key by digest (its plaintext is never committed),
+    // then the public key and the fingerprint verbatim.
     let r = Ref::parse("vw://shared/bootstrap-node#private_key").unwrap();
     let secret = provider.get_secret(&session, &r).await.unwrap();
+    let key = secret
+        .field("private_key")
+        .unwrap()
+        .expose_secret()
+        .to_string();
+    let digest: String = sha2::Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     assert_eq!(
-        secret.field("private_key").unwrap().expose_secret(),
-        fx["expect"]["sshkey_private_key"].as_str().unwrap()
+        digest,
+        fx["expect"]["sshkey_private_key_sha256"].as_str().unwrap()
     );
     assert_eq!(
         secret.field("public_key").unwrap().expose_secret(),

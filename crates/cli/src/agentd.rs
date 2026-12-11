@@ -138,6 +138,80 @@ impl KeyEntry {
 // Loading: allowlist → decrypted keys (fail closed)
 // ---------------------------------------------------------------------------
 
+/// Parse an OpenSSH private key from its PEM armor, whatever the Base64
+/// line width.
+///
+/// `ssh_key::PrivateKey::from_openssh` accepts only a body wrapped at
+/// exactly the width its own encoder writes (70 columns). `ssh-keygen`
+/// writes 70, but OpenSSL, Python and most editors wrap at 64, and the
+/// decoder then fails with a misleading Base64 error. So the armor is
+/// located from the text itself and the decoder is handed the raw bytes.
+/// The armor's label is not compared by name: what makes the value an
+/// OpenSSH private key is decided by the decoder, which accepts only that
+/// structure, so a PEM block of any other type fails there.
+fn parse_openssh_key(value: &str) -> Result<ssh_key::PrivateKey, String> {
+    use base64::Engine as _;
+    use zeroize::Zeroizing;
+
+    let mut body = Zeroizing::new(String::new());
+    let mut inside = false;
+    let mut ended = false;
+    for raw in value.lines() {
+        let line = raw.trim();
+        if !inside {
+            if line.starts_with("-----BEGIN ") && line.ends_with("-----") {
+                inside = true;
+            }
+            continue;
+        }
+        if line.starts_with("-----END ") && line.ends_with("-----") {
+            ended = true;
+            break;
+        }
+        body.push_str(line);
+    }
+    let decoded = match (inside, ended) {
+        (true, true) => base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .map_err(|e| format!("Base64 body: {e}")),
+        _ => Err("not an OpenSSH private key (no complete PEM armor)".to_string()),
+    };
+    let der = Zeroizing::new(decoded?);
+    ssh_key::PrivateKey::from_bytes(&der).map_err(|e| e.to_string())
+}
+
+/// Prefix a provider error's message with the allowlist ref it concerns while
+/// keeping its class, so the CLI still maps a transport failure to exit 4 and
+/// a missing item to exit 5.
+fn name_ref(e: cryptile_core::ProviderError, spec: &str) -> cryptile_core::ProviderError {
+    use cryptile_core::ProviderError::*;
+    let named = |m: String| format!("--allow '{spec}': {m}");
+    match e {
+        Auth(m) => Auth(named(m)),
+        Forbidden(m) => Forbidden(named(m)),
+        NotFound(m) => NotFound(named(m)),
+        Transport(m) => Transport(named(m)),
+        Server(m) => Server(named(m)),
+        BadRef(m) => BadRef(named(m)),
+        Crypto(m) => Crypto(named(m)),
+        NoSession => NoSession,
+        AuthExpired => AuthExpired,
+        TwoFactorRequired { providers } => TwoFactorRequired { providers },
+    }
+}
+
+/// A parsed key must be usable for signing. A passphrase-protected key
+/// parses (its public half is readable) but carries no plaintext secret, so
+/// it would be listed and then refuse every signature; refuse it at startup
+/// instead, naming the ref.
+fn ensure_usable(parsed: &ssh_key::PrivateKey) -> Result<(), String> {
+    if parsed.is_encrypted() {
+        Err("encrypted SSH key (passphrase-protected); the daemon needs an unencrypted key".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Resolve, decrypt, sniff, and parse every allowlisted ref. Any failure is
 /// fatal and names the ref — never key material.
 pub async fn load_keys(
@@ -152,7 +226,7 @@ pub async fn load_keys(
         let secret = provider
             .get_secret(session, &r)
             .await
-            .map_err(|e| NotFound(format!("--allow '{spec}': fetch failed: {e}")))?;
+            .map_err(|e| name_ref(e, spec))?;
         let field = secret.field(&r.field).ok_or_else(|| {
             NotFound(format!("--allow '{spec}': field '{}' not present", r.field))
         })?;
@@ -162,8 +236,9 @@ pub async fn load_keys(
                 "--allow '{spec}': value is not an SSH private key (refusing)"
             )));
         }
-        let parsed = ssh_key::PrivateKey::from_openssh(value)
+        let parsed = parse_openssh_key(value)
             .map_err(|e| BadRef(format!("--allow '{spec}': unparseable SSH key: {e}")))?;
+        ensure_usable(&parsed).map_err(|e| BadRef(format!("--allow '{spec}': {e}")))?;
         let comment = r.locus.rsplit('/').next().unwrap_or(spec).to_string();
         keys.push(KeyEntry {
             comment,
@@ -235,13 +310,23 @@ impl ssh_agent_lib::agent::Session for VaultAgent {
 // Socket lifecycle
 // ---------------------------------------------------------------------------
 
-/// Resolve the socket path: `--socket` override, else
-/// `$XDG_RUNTIME_DIR/cryptile-agent.sock`, else the system temp dir.
+/// The daemon's socket file name.
+const SOCKET_NAME: &str = "cryptile-agent.sock";
+
+/// Resolve the socket path: `--socket` overrides; otherwise the socket file
+/// inside `$XDG_RUNTIME_DIR`, or inside the system temp directory when that
+/// variable is unset.
 pub fn default_socket_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("cryptile-agent.sock");
+    socket_path_in(std::env::var_os("XDG_RUNTIME_DIR"), std::env::temp_dir())
+}
+
+/// The socket path for a runtime directory and a fallback, with no
+/// environment access, so the rule is unit-testable.
+fn socket_path_in(xdg_runtime_dir: Option<std::ffi::OsString>, fallback: PathBuf) -> PathBuf {
+    match xdg_runtime_dir {
+        Some(dir) => PathBuf::from(dir).join(SOCKET_NAME),
+        None => fallback.join(SOCKET_NAME),
     }
-    std::env::temp_dir().join("cryptile-agent.sock")
 }
 
 /// Bind the socket per the lifecycle contract: refuse to steal a
@@ -372,6 +457,162 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Any PEM line width parses. The library's own decoder accepts only its
+    /// encoder's 70 columns, so a 64-column body (OpenSSL, Python, editors),
+    /// a wider one, an unwrapped one and a CRLF body are all valid keys.
+    #[test]
+    fn openssh_key_parses_at_any_wrap_width() {
+        use ssh_key::rand_core::OsRng;
+        let kp = ssh_key::private::Ed25519Keypair::random(&mut OsRng);
+        let key =
+            ssh_key::PrivateKey::new(ssh_key::private::KeypairData::Ed25519(kp), "wrap").unwrap();
+        let native = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        let (begin, end) = armor_lines();
+        let joined: String = native
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .map(str::trim_end)
+            .collect();
+        for (name, width, eol) in [
+            ("64-column LF", 64, "\n"),
+            ("64-column CRLF", 64, "\r\n"),
+            ("76-column LF", 76, "\n"),
+            ("unwrapped", usize::MAX, "\n"),
+        ] {
+            let mut rewrapped = begin.clone();
+            rewrapped.push_str(eol);
+            for chunk in joined.as_bytes().chunks(width) {
+                rewrapped.push_str(std::str::from_utf8(chunk).unwrap());
+                rewrapped.push_str(eol);
+            }
+            rewrapped.push_str(&end);
+            let parsed = parse_openssh_key(&rewrapped).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                parsed.to_openssh(ssh_key::LineEnding::LF).unwrap().as_str(),
+                native.as_str(),
+                "{name}: re-encoded key differs"
+            );
+        }
+    }
+
+    /// The BEGIN and END lines of the armor, taken from the library's own
+    /// encoder so the marker is spelled nowhere in this repository.
+    fn armor_lines() -> (String, String) {
+        use ssh_key::rand_core::OsRng;
+        let kp = ssh_key::private::Ed25519Keypair::random(&mut OsRng);
+        let key =
+            ssh_key::PrivateKey::new(ssh_key::private::KeypairData::Ed25519(kp), "a").unwrap();
+        let pem = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        (
+            pem.lines().next().unwrap().to_string(),
+            pem.lines().last().unwrap().to_string(),
+        )
+    }
+
+    /// Fail closed: no armor, a truncated body, and bytes that are not an
+    /// OpenSSH key structure are all refused.
+    #[test]
+    fn key_that_is_not_an_openssh_private_key_is_refused() {
+        let (begin, end) = armor_lines();
+        assert!(parse_openssh_key("not a key").is_err());
+        assert!(parse_openssh_key(&format!("{begin}\nAAAA\n{end}")).is_err());
+        assert!(parse_openssh_key(&format!("{begin}\nAAAA\n")).is_err());
+        // A PEM block of another type (a certificate here) is not an OpenSSH
+        // private key, whatever its label says.
+        let other = format!(
+            "-----BEGIN {}-----\nAAAA\n-----END {}-----",
+            "CERTIFICATE", "CERTIFICATE"
+        );
+        assert!(parse_openssh_key(&other).is_err());
+    }
+
+    /// A passphrase-protected key parses into an "encrypted" placeholder:
+    /// it has a readable public half and no usable secret. It must be
+    /// refused at startup rather than listed and left unable to sign. The
+    /// structure is assembled by hand (a valid OpenSSH envelope whose private
+    /// section is opaque ciphertext), so no key material exists anywhere.
+    #[test]
+    fn encrypted_key_is_refused_at_startup() {
+        fn put_string(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        use ssh_key::rand_core::OsRng;
+        let kp = ssh_key::private::Ed25519Keypair::random(&mut OsRng);
+        let key =
+            ssh_key::PrivateKey::new(ssh_key::private::KeypairData::Ed25519(kp), "e").unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"openssh-key-v1\0");
+        put_string(&mut bytes, b"aes256-ctr");
+        put_string(&mut bytes, b"bcrypt");
+        put_string(&mut bytes, &[0u8; 16]); // kdf options: opaque salt
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        put_string(&mut bytes, &key.public_key().to_bytes().unwrap());
+        put_string(&mut bytes, &[7u8; 32]); // private section: opaque ciphertext, block-aligned
+        use base64::Engine as _;
+        let (begin, end) = armor_lines();
+        let body = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let armored = format!("{begin}\n{body}\n{end}");
+        match parse_openssh_key(&armored) {
+            // Whichever layer refuses it, the key never becomes usable.
+            Err(_) => {}
+            Ok(parsed) => assert!(ensure_usable(&parsed).is_err(), "encrypted key accepted"),
+        }
+        // And the plain, unencrypted form of the same key is accepted.
+        let plain = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        ensure_usable(&parse_openssh_key(&plain).unwrap()).unwrap();
+    }
+
+    /// A fetch failure names the allowlist ref and keeps its class: the CLI
+    /// maps a missing item to exit 5 and a transport failure to exit 4.
+    #[test]
+    fn fetch_failure_keeps_its_class_and_names_the_ref() {
+        use cryptile_core::ProviderError::*;
+        match name_ref(Transport("connection refused".into()), "vw://a/b#k") {
+            Transport(m) => assert_eq!(m, "--allow 'vw://a/b#k': connection refused"),
+            other => panic!("class lost: {other:?}"),
+        }
+        match name_ref(NotFound("no such item".into()), "vw://a/b#k") {
+            NotFound(m) => assert!(m.starts_with("--allow 'vw://a/b#k': no such item")),
+            other => panic!("class lost: {other:?}"),
+        }
+    }
+
+    /// An RSA key under 2048 bits can arrive in a stored file (the library
+    /// only refuses to generate one), so the daemon refuses to sign with it.
+    #[test]
+    fn rsa_key_below_2048_bits_is_refused() {
+        use ssh_key::rand_core::OsRng;
+        let small = rsa::RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+        let kp = ssh_key::private::RsaKeypair::try_from(&small).unwrap();
+        let key =
+            ssh_key::PrivateKey::new(ssh_key::private::KeypairData::Rsa(kp), "small").unwrap();
+        let entry = KeyEntry {
+            comment: "small".into(),
+            private: key,
+        };
+        assert!(entry
+            .sign(&sign_req(&entry, ssh_agent_lib::proto::RSA_SHA2_256))
+            .is_err());
+        assert!(entry
+            .sign(&sign_req(&entry, ssh_agent_lib::proto::RSA_SHA2_512))
+            .is_err());
+    }
+
+    /// Default socket path: inside the runtime directory when it is set,
+    /// inside the fallback otherwise.
+    #[test]
+    fn socket_path_follows_the_runtime_directory() {
+        assert_eq!(
+            socket_path_in(Some("/run/user/1000".into()), "/tmp/fallback".into()),
+            PathBuf::from("/run/user/1000/cryptile-agent.sock")
+        );
+        assert_eq!(
+            socket_path_in(None, "/tmp/fallback".into()),
+            PathBuf::from("/tmp/fallback/cryptile-agent.sock")
+        );
+    }
+
     use signature::Verifier as _;
     use ssh_agent_lib::agent::Session as _;
     use ssh_agent_lib::proto::message::PublicCredential;

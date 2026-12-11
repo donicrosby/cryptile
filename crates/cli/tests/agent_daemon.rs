@@ -180,11 +180,19 @@ fn spawn_daemon(dir: &std::path::Path, socket: &std::path::Path, allow: &str) ->
         .arg(allow)
         .arg("--socket")
         .arg(socket)
-        .stdout(std::process::Stdio::null())
+        .stdout(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(socket.with_extension("stdout"))
+                .unwrap(),
+        )
         .stderr(
             std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(true)
                 .open(socket.with_extension("stderr"))
                 .unwrap(),
         )
@@ -223,6 +231,8 @@ async fn agent_daemon_lists_signs_and_verifies_over_real_socket() {
     let _ = std::fs::remove_file(&socket);
 
     let ssh_name = "bootstrap-node"; // fixture's plaintext sshkey item name
+    let _ = std::fs::remove_file(socket.with_extension("stdout"));
+    let _ = std::fs::remove_file(socket.with_extension("stderr"));
     let _daemon = spawn_daemon(
         &dir,
         &socket,
@@ -233,10 +243,44 @@ async fn agent_daemon_lists_signs_and_verifies_over_real_socket() {
         "daemon never became connectable"
     );
 
+    // Startup is complete once the socket accepts: keys were loaded first.
+    // One stderr line names the socket and the key count; stdout is silent.
+    let startup_requests = server.received_requests().await.unwrap().len();
+    let stderr = std::fs::read_to_string(socket.with_extension("stderr")).unwrap();
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "exactly one startup line on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&socket.display().to_string()) && stderr.contains("serving 1 key"),
+        "startup line names the socket path and the key count: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(socket.with_extension("stdout")).unwrap(),
+        Vec::<u8>::new(),
+        "the daemon writes nothing to stdout"
+    );
+
     let mut client = connect_client(&socket).await;
     let identities = client.request_identities().await.unwrap();
     assert_eq!(identities.len(), 1, "exactly the allowlisted key is listed");
     assert_eq!(identities[0].comment, ssh_name);
+
+    // The listed key IS the vault item's key: it equals the public key the
+    // Python oracle derived from the private key it sealed into the fixture.
+    let oracle_pub =
+        ssh_key::PublicKey::from_openssh(fx["expect"]["sshkey_public_key"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(
+        identities[0].credential.key_data(),
+        oracle_pub.key_data(),
+        "listed public key differs from the fixture's"
+    );
+    assert_eq!(
+        oracle_pub.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+        fx["expect"]["sshkey_key_fingerprint"].as_str().unwrap()
+    );
 
     // Sign through the socket; verify against the LISTED public blob (not
     // anything local) — the wire round trip is the assertion.
@@ -293,8 +337,18 @@ async fn agent_daemon_lists_signs_and_verifies_over_real_socket() {
     blob.verify(b"post-refusal payload", &again)
         .expect("post-refusal signature verifies");
 
-    // The vault never saw a second fetch burst: key loading happened once
-    // at startup (sync + collections only, from seed_state's session).
+    // The vault saw nothing while serving: key loading happened once at
+    // startup, and every request above was answered from memory.
+    let serving_requests = server.received_requests().await.unwrap().len();
+    assert_eq!(
+        serving_requests, startup_requests,
+        "serving must not touch the vault"
+    );
+    assert_eq!(
+        std::fs::read(socket.with_extension("stdout")).unwrap(),
+        Vec::<u8>::new(),
+        "the daemon writes nothing to stdout while serving"
+    );
     drop(client);
     drop(_daemon);
     drop(state_tmp);

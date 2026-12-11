@@ -12,6 +12,7 @@ import json
 import os
 
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives.asymmetric import padding as apad, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -107,9 +108,41 @@ def main():
     id_ssn = enc2(org_enc, org_mac, b"123-45-6789")
 
     ssh_name = enc2(org_enc, org_mac, b"bootstrap-node")
-    ssh_priv = enc2(org_enc, org_mac, b"-----BEGIN OPENSSH PRIVATE KEY-----\n...")
-    ssh_pub = enc2(org_enc, org_mac, b"ssh-ed25519 AAAAC3Nz... bootstrap")
-    ssh_fp = enc2(org_enc, org_mac, b"SHA256:abc123")
+    # The SSH key is a REAL throwaway ed25519 key. The agent daemon parses
+    # this format at startup, and a placeholder body passes a sniff and then
+    # fails the first real parser. The public line and the fingerprint derive
+    # from the same key, so the three expectations agree.
+    ed = ed25519.Ed25519PrivateKey.generate()
+    ssh_priv_bytes = ed.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    )
+    ssh_priv_plain = ssh_priv_bytes.decode().rstrip("\n")
+    ssh_wire = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + ed.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    ssh_pub_plain = "ssh-ed25519 " + b64(ssh_wire) + " bootstrap"
+    ssh_fp_plain = "SHA256:" + base64.b64encode(
+        hashlib.sha256(ssh_wire).digest()
+    ).decode().rstrip("=")
+    # Self-check 1: the stored private key must parse and carry the same
+    # public half.
+    reloaded = serialization.load_ssh_private_key(ssh_priv_bytes, password=None)
+    assert reloaded.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    ) == ssh_wire[-32:], "fixture ssh key: private and public halves disagree"
+    # Self-check 2: the hand-built wire form must be byte-for-byte what the
+    # library itself emits as the OpenSSH public key.
+    lib_pub = ed.public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+    ).decode().split()
+    assert lib_pub[0] == "ssh-ed25519" and lib_pub[1] == b64(ssh_wire), (
+        "fixture ssh key: hand-built wire form differs from the library's"
+    )
+    ssh_priv = enc2(org_enc, org_mac, ssh_priv_plain.encode())
+    ssh_pub = enc2(org_enc, org_mac, ssh_pub_plain.encode())
+    ssh_fp = enc2(org_enc, org_mac, ssh_fp_plain.encode())
 
     # Login with a multi-uri array to pin the uris mapping.
     multi_name = enc2(org_enc, org_mac, b"multi-uri")
@@ -216,9 +249,13 @@ def main():
             "card_code": "417",
             "identity_passport_number": "P1234567",
             "identity_ssn": "123-45-6789",
-            "sshkey_private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\n...",
-            "sshkey_public_key": "ssh-ed25519 AAAAC3Nz... bootstrap",
-            "sshkey_key_fingerprint": "SHA256:abc123",
+            # The private key itself is deliberately NOT written here: a key
+            # body in a committed file is key material in the repository, even
+            # as a throwaway. Tests compare this digest of the exact plaintext
+            # (no trailing newline), which the vault item above decrypts to.
+            "sshkey_private_key_sha256": hashlib.sha256(ssh_priv_plain.encode()).hexdigest(),
+            "sshkey_public_key": ssh_pub_plain,
+            "sshkey_key_fingerprint": ssh_fp_plain,
             "multiuri_uri": "https://a.example.com",
             "multiuri_uris": "https://a.example.com\nhttps://b.example.com\nhttps://c.example.com",
             "cipherkey_notes": "sealed under its own key",

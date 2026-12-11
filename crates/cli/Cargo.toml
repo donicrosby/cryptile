@@ -27,6 +27,10 @@ rpassword.workspace = true
 # requires the same 0.9 series).
 rsa.workspace = true
 signature.workspace = true
+# The agent daemon unwraps PEM armor itself so a key parses at any Base64
+# line width; the temporary copies of key material are zeroized.
+base64.workspace = true
+zeroize.workspace = true
 # ssh-agent protocol server + client oracle (agent daemon). MPL-free dual
 # license (MIT OR Apache-2.0). Exact pins per the 0.x dependency policy.
 ssh-agent-lib = "=0.6.0"
@@ -53,5 +57,4 @@ fidoh-pcsc = ["fidoh", "cryptile-vaultwarden/fidoh-pcsc"]
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
-base64.workspace = true
 wiremock.workspace = true
