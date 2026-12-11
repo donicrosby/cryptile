@@ -140,6 +140,25 @@ Every env file, explicit or auto-discovered, SHALL be read through a 1 MiB size 
 - **THEN** cryptile exits 2 naming the path and the line holding the NUL
 - **AND** proved by run_env_file_nul_is_exit_2
 
+### Requirement: Env file output cap
+
+Each env file's yield SHALL be bounded: the byte lengths of the keys and expanded values it defines, summed while it is parsed, SHALL NOT exceed 1 MiB (1,048,576 bytes). Past it `run` SHALL exit 2 naming the path and the line that crossed it, before the expanded value is built. Each file is bounded on its own; inherited variables are not counted.
+
+#### Scenario: expanded output over the cap is exit 2
+- **WHEN** an env file under the read cap defines variables whose keys and expanded values sum to more than 1 MiB (one large value referenced by many lines)
+- **THEN** cryptile exits 2 naming the path and the line that crossed the cap, the message carries no value, and the program never starts
+- **AND** proved by run_env_file_output_over_cap_is_exit_2
+
+#### Scenario: expanded output at the cap is accepted
+- **WHEN** the sum equals the cap exactly
+- **THEN** the file loads and run proceeds
+- **AND** proved by run_env_file_output_at_cap_ok
+
+#### Scenario: each file bounded on its own
+- **WHEN** two explicit env files each yield at most 1 MiB
+- **THEN** both load although together they exceed 1 MiB
+- **AND** proved by run_env_file_output_cap_is_per_file
+
 ### Requirement: Env file grammar
 
 The parser SHALL read `KEY=VALUE` statements, KEY matching `[A-Za-z_][A-Za-z0-9_]*` and case-sensitive, with an optional leading `export `. A VALUE SHALL be a concatenation of unquoted, double-quoted and single-quoted segments. A malformed line, invalid key or unterminated quote SHALL exit 2 naming the file and line.
@@ -364,7 +383,7 @@ Unquoted and double-quoted segments SHALL interpolate `$NAME`/`${NAME}` (NAME `[
 
 ### Requirement: Environment precedence
 
-For each key the child environment SHALL take the inherited shell value when the key exists in the inherited environment, otherwise the env-file value; among env files the later file wins. Precedence SHALL apply before reference classification, so a shadowed env-file value is parsed but never resolved. References SHALL resolve wherever they appear in the merged environment, shell included.
+For each key the child environment SHALL take the inherited shell value when the key exists in the inherited environment, otherwise the env-file value; among env files the later file wins. Precedence SHALL apply before reference classification, so a shadowed env-file value is parsed but never resolved. References SHALL resolve wherever they appear in the merged environment, shell included. This holds byte for byte for variables that are not valid UTF-8.
 
 #### Scenario: shell value wins
 - **WHEN** a key exists in both the inherited environment and an env file
@@ -385,6 +404,11 @@ For each key the child environment SHALL take the inherited shell value when the
 - **WHEN** an inherited shell variable's value is a whole-value reference
 - **THEN** the child receives the resolved secret
 - **AND** proved by run_inherited_reference_resolved
+
+#### Scenario: inherited non-UTF-8 variable passed through
+- **WHEN** the inherited environment holds a variable whose value is not valid UTF-8
+- **THEN** the child receives it byte for byte, in both inherit modes when its key is in the minimal set
+- **AND** proved by run_non_utf8_inherited_var_passes_through
 
 ### Requirement: Minimal child environment
 

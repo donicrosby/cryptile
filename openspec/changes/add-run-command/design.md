@@ -285,6 +285,16 @@ FIFO fed by another tool) while adding nothing to safety. Local probes confirm
 the mechanics: a bounded read of `/dev/zero` terminates, a FIFO with a writer
 reads like a file, and reading a directory fails with a typed I/O error.
 
+The same 1 MiB number bounds each file's EXPANDED output: the byte lengths of
+the keys and expanded values it defines, summed while it is parsed, must not
+exceed 1,048,576. Past it `run` exits 2 naming the path and the line that
+crossed it, refused before the expanded value is built. Reason: the read cap
+bounds the input, but interpolation can multiply it — one 500 KB value
+referenced by thousands of lines would otherwise demand about 128 GB from a
+legal 1 MiB file, an allocator abort outside the typed-error contract. Each
+file is bounded on its own; inherited variables are not counted, because they
+are not that file's yield.
+
 ## Additional design decisions (details the rulings leave open)
 
 ### D20: Classification algorithm, exactly
@@ -371,7 +381,9 @@ followed by a name start is literal. Single-quoted segments are copied verbatim.
   origin, line, key and reason. Errors carry origin + line (where the rule
   has a line) + reason; the interpolation refusal additionally carries the
   key. The reason names the rule violated, never the line's content (D27).
-  The CLI boundary maps them to exit 2.
+  The expanded-output refusal additionally carries the line where a
+  variable's bytes crossed the cap — the path and line, never the value or
+  any fragment of it. The CLI boundary maps them to exit 2.
 - `ops::get_many(provider: &dyn Provider, session: Session, refs: &[Ref]) ->
   Result<(Session, Vec<SecretString>), ProviderError>` — values in input order;
   one `get_secret` per distinct `(scheme, locus)`; field selection identical to
@@ -427,6 +439,9 @@ All on stderr; cryptile adds nothing to the child's stdout.
 - env-file errors: `error: env file <path>: <reason>` — grammar and NUL add
   `line <n>`; over-cap names the path and the cap. The reason names the rule
   violated — never the line's content
+- expanded-output refusal: `error: env file <path>: line <n>: expanded
+  variables exceed the 1048576-byte cap` — the line that crossed the cap,
+  never the value
 - NUL in a resolved value: `error: value for <KEY> contains NUL; refusing to
   start` (exit 6)
 - spawn failure: `error: cannot start <program>: <io error>` (exit 127)
