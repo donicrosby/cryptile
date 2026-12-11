@@ -353,6 +353,14 @@ fn scan_unquoted(cur: &mut Cursor<'_>, out: &mut String, preceded: &mut bool) {
                 cur.skip_to_eol();
                 return;
             }
+            Some('\\') => {
+                cur.bump();
+                match cur.peek() {
+                    None | Some('\n') => out.push('\\'),
+                    Some(_) => out.push(scan_escape(cur)),
+                }
+                *preceded = false;
+            }
             Some(c) => {
                 cur.bump();
                 out.push(c);
@@ -381,9 +389,32 @@ fn scan_double_quoted(
                 cur.bump();
                 return Ok(());
             }
+            Some('\\') => {
+                cur.bump();
+                out.push(scan_escape(cur));
+            }
             Some(c) => {
                 cur.bump();
                 out.push(c);
+            }
+        }
+    }
+}
+
+/// Consume the character after a backslash and return what it contributes.
+/// `\n`, `\r` and `\t` become their control characters; every other `\x`
+/// contributes `x` literally (so `\$` cannot start interpolation). A
+/// backslash at end of input stays a literal backslash.
+fn scan_escape(cur: &mut Cursor<'_>) -> char {
+    match cur.peek() {
+        None => '\\',
+        Some(c) => {
+            cur.bump();
+            match c {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
             }
         }
     }
@@ -683,5 +714,21 @@ mod tests {
             "names the line the quote opened on: {msg}"
         );
         assert!(msg.contains("unterminated"), "names the rule: {msg}");
+    }
+
+    #[test]
+    fn unquoted_escapes() {
+        assert_eq!(
+            parse("A=\\n\\r\\t\\\\\\$\\\"\\'\\q\n").expect("unquoted escapes"),
+            map(&[("A", "\n\r\t\\$\"'q")])
+        );
+    }
+
+    #[test]
+    fn double_quoted_escapes() {
+        assert_eq!(
+            parse("A=\"\\n\\r\\t\\\\\\$\\\"\\'\\q\"\n").expect("double-quoted escapes"),
+            map(&[("A", "\n\r\t\\$\"'q")])
+        );
     }
 }
