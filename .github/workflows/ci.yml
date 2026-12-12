@@ -52,6 +52,16 @@ jobs:
       # -> udev) build against system headers; the featured webauthn,fidoh
       # leg is the only CI job compiling the legacy USB path (default
       # features never pull it).
+      #
+      # The headers all come from Ubuntu's archive. The runner image also
+      # carries Microsoft's apt source, which `apt-get update` refreshes like
+      # any other; a 403 from that host has failed this step on a commit
+      # whose every other job was green. Drop that source first, and fail
+      # here if it is still configured anywhere, rather than let the install
+      # depend on a third party this job needs nothing from.
+      - run: |
+          sudo grep -rl 'packages.microsoft.com' /etc/apt/sources.list.d/ | sudo xargs -r rm -f
+          ! grep -rq 'packages.microsoft.com' /etc/apt/sources.list /etc/apt/sources.list.d/
       - run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev libudev-dev pkg-config
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --features ${{ matrix.features }} -- -D warnings
