@@ -529,8 +529,10 @@ async fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, String> {
 }
 
 /// Removes the socket file when dropped, so every exit path after a
-/// successful bind — a server error, a panic unwinding through `run` —
-/// leaves no dead path behind. The signal path removes it itself.
+/// successful bind — a shutdown signal, a server error, a panic unwinding
+/// through `run` — leaves no dead path behind. The shutdown signals are
+/// registered before the bind (see `Shutdown`), so none can kill the
+/// process and skip this drop.
 struct SocketFile(PathBuf);
 
 impl Drop for SocketFile {
@@ -539,21 +541,41 @@ impl Drop for SocketFile {
     }
 }
 
-/// Signal-gated shutdown. Runs alongside `listen`; on SIGINT, SIGTERM
-/// or SIGHUP (a closing terminal) the socket file is removed and the
-/// daemon exits 0.
-async fn unlink_on_signal(path: PathBuf) {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-        _ = hup.recv() => {}
+/// The shutdown signals — SIGINT, SIGTERM and SIGHUP (a closing terminal)
+/// — registered as one waitable set.
+///
+/// They MUST be registered before the socket exists. A signal that lands
+/// after the bind but before its handler is in place keeps its default
+/// meaning: it kills the process outright, and the socket file stays
+/// behind, because no destructor runs. A client can connect the instant the
+/// socket is bound, so there is no safe "later". Registered first, a signal
+/// is queued for the daemon whenever it arrives.
+struct Shutdown {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+    hup: tokio::signal::unix::Signal,
+}
+
+impl Shutdown {
+    fn register() -> std::io::Result<Shutdown> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Shutdown {
+            term: signal(SignalKind::terminate())?,
+            int: signal(SignalKind::interrupt())?,
+            hup: signal(SignalKind::hangup())?,
+        })
     }
-    let _ = std::fs::remove_file(&path);
-    std::process::exit(0);
+
+    /// Resolves once any shutdown signal has arrived. The caller then
+    /// returns normally, so the socket guard removes the file and the keys
+    /// are wiped on the way out — never `process::exit`, which skips both.
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+            _ = self.hup.recv() => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -648,6 +670,12 @@ pub async fn run(
     // vault session are all dropped inside `load`. ---
     let keys = load(state, allow, passphrase_env).await?;
 
+    // Before the socket exists: see `Shutdown`. Registered any later, a
+    // signal landing between the bind and the registration would kill the
+    // process outright and leave the socket file behind.
+    let mut shutdown = Shutdown::register()
+        .map_err(|e| StartError::Fatal(format!("shutdown signal handler: {e}")))?;
+
     let listener = bind_socket(&socket_path).await.map_err(StartError::Fatal)?;
     let _socket_file = SocketFile(socket_path.clone());
 
@@ -657,11 +685,14 @@ pub async fn run(
         socket_path.display()
     );
 
-    tokio::spawn(unlink_on_signal(socket_path));
-
-    ssh_agent_lib::agent::listen(listener, VaultAgent::new(keys))
-        .await
-        .map_err(|e| StartError::Fatal(format!("agent server: {e}")))
+    tokio::select! {
+        // `_socket_file` is alive on every path out of here, so its drop
+        // removes the socket whether a signal or the server ended the run.
+        _ = shutdown.recv() => Ok(()),
+        result = ssh_agent_lib::agent::listen(listener, VaultAgent::new(keys)) => {
+            result.map_err(|e| StartError::Fatal(format!("agent server: {e}")))
+        }
+    }
 }
 
 /// The load phase on its own, so that the copies it makes — the keyring

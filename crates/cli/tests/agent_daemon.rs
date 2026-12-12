@@ -493,6 +493,49 @@ async fn agent_shuts_down_cleanly_on_sigterm_sigint_and_sighup() {
     }
 }
 
+/// A shutdown signal that arrives the instant the socket accepts a
+/// connection is still a clean shutdown.
+///
+/// Regression. The signal handlers used to be registered only after the
+/// bind, so a signal in that window kept its default meaning: it killed the
+/// daemon and left the socket file behind. That failed once on a loaded CI
+/// runner in about sixty signals and never on a fast machine, so this
+/// repeats the earliest signal a client can send, with nothing between the
+/// connect and the kill: `wait_for_socket` IS the connect.
+#[tokio::test]
+async fn agent_catches_a_signal_the_instant_the_socket_exists() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    mount_vw(&server, &fx).await;
+    let (_state_tmp, dir) = seed_state(&server, &fx).await;
+
+    for attempt in 0..16 {
+        let socket = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("agentd-e2e-instant-{attempt}.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let mut daemon = spawn_daemon(
+            &dir,
+            &socket,
+            "vw://shared/bootstrap-node#private_key",
+            &format!("instant-{attempt}"),
+        );
+        assert!(
+            wait_for_socket(&socket, std::time::Duration::from_secs(15)),
+            "attempt {attempt}: daemon never became connectable"
+        );
+        let status = daemon.stop(libc::SIGTERM);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "attempt {attempt}: the daemon must exit 0 on a signal, got {status}"
+        );
+        assert!(
+            !socket.exists(),
+            "attempt {attempt}: the socket file must be unlinked on shutdown"
+        );
+    }
+}
+
 /// Core dumps are disabled before any key is loaded, and — where the
 /// kernel allows it — the process is not dumpable, which also keeps
 /// same-user processes out of its memory.
