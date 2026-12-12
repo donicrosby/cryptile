@@ -24,7 +24,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace                                  # default features
 cargo test --workspace --features cryptile-vaultwarden/fidoh
 cargo test --workspace --features cryptile-vaultwarden/webauthn,fidoh
-openspec validate --strict                              # when touching openspec/
+scripts/openspec validate --strict                    # when touching openspec/ (the CLI at the release pinned in scripts/openspec)
 ```
 
 Report each rc verbatim. A gate you didn't run is a gate that failed.

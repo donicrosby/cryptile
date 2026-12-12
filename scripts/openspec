@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The OpenSpec CLI at this repository's release. Run every CLI call through it, from any directory:
+#
+#   scripts/openspec validate <change> --strict
+#   scripts/openspec archive <change> --yes
+#
+# The release is the newest that has cooked for at least seven days. It is named in this one
+# place and moves only with the store re-proven: the validator run at the old and at the new
+# release with the same result. Never a bare `openspec` or an unpinned `npx`, which run whatever
+# was published last. Override for a proof run: OPENSPEC_VERSION=<release> scripts/openspec ...
+set -u
+VERSION="${OPENSPEC_VERSION:-2.3.0}"
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$root" || exit 1
+exec npx -y "@fission-ai/openspec@${VERSION}" "$@"
