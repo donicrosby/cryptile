@@ -6,11 +6,21 @@
 version = 2
 yanked = "deny"
 ignore = [
-  # RUSTSEC-2023-0071 (Marvin Attack, rsa): unpatched upstream, no safe
-  # upgrade exists. Accepted for a scoped reason: cryptile uses rsa ONLY to
-  # unwrap the org key — one local decrypt against the user's own trusted
-  # server per sync; no attacker-controlled timing oracle at our boundary.
-  # Revisit when RustCrypto ships the constant-time rewrite.
+  # RUSTSEC-2023-0071 (Marvin Attack, rsa): patched upstream — rsa 0.10.0 is
+  # the constant-time rewrite (crypto-bigint, draft-irtf-cfrg-rsa-guidance).
+  # Adopting it is a generation migration (digest, sha1 and sha2 0.11;
+  # signature 3; pkcs1 0.8; pkcs8 0.11; spki 0.8), and a single-generation
+  # lock is blocked by ssh-agent-lib 0.6.0 -> ssh-key 0.6.7 -> rsa 0.9 — the
+  # same edge that holds RUSTSEC-2026-0620 open below. Until that migration
+  # lands the ignore covers rsa 0.9.10 on every path. Accepted for a scoped
+  # reason: cryptile's own rsa use is local-only private-key work —
+  # unwrapping the org key (one local decrypt against the user's own trusted
+  # server per sync) and, since 0.5.0, the agent daemon signing with the
+  # user's own keys over the local agent socket. Only the user's own server
+  # and whoever reaches that socket feed the private-key operation, and a
+  # same-machine attacker already defeats a secrets CLI's threat model.
+  # Revisit when the rsa 0.10 migration lands — an OpenSpec change, not a
+  # lockfile bump.
   "RUSTSEC-2023-0071",
   # RUSTSEC-2026-0387 (crypto-bigint timing variability): no patched 0.5.x
   # exists; the fix requires >=0.7.6, i.e. the new elliptic-curve/ecdsa/p256

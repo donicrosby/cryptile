@@ -12,10 +12,14 @@ updates:
       cargo-minor-patch:
         update-types: [minor, patch]
     ignore:
-      # rsa (0.9.x) still consumes digest 0.10; sha1 0.11 needs digest 0.11.
-      # Merging sha1 >= 0.11 yields two sha1/digest generations and breaks
-      # Oaep::new::<sha1::Sha1>() in crates/vaultwarden. Revisit when rsa
-      # releases a digest-0.11 generation.
+      # The workspace pins rsa 0.9, which consumes digest 0.10; sha1 0.11
+      # implements digest 0.11. Merging sha1 >= 0.11 alone yields two
+      # sha1/digest generations and breaks Oaep::new::<sha1::Sha1>() in
+      # crates/vaultwarden. rsa 0.10.0 is the digest-0.11 generation, but
+      # moving to it is blocked by ssh-agent-lib 0.6.0 -> ssh-key 0.6.7 ->
+      # rsa 0.9 (the RUSTSEC-2023-0071 note in deny.toml). Revisit when that
+      # migration lands: sha1 moves in the same change, and this rule goes
+      # with it.
       - dependency-name: "sha1"
         versions: [">=0.11"]
       # webauthn-authenticator-rs 0.6 turned WebauthnAuthenticator from a
