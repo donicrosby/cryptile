@@ -22,6 +22,16 @@ updates:
       # with it.
       - dependency-name: "sha1"
         versions: [">=0.11"]
+      # The same keystone from the signature side (PR #30): ssh-agent-lib
+      # 0.6.0 and ssh-key 0.6.7 pin signature ^2, and crates/cli/src/agentd.rs
+      # calls Signer/Verifier methods on their KeypairData/KeyData and on rsa
+      #0.9's pkcs1v15::SigningKey, all of which implement the signature-2
+      # traits. Bumping the workspace's own signature to 3 leaves 2.2.0 in
+      # the graph next to 3.0.0 and those calls stop resolving (E0599 in all
+      # four check jobs). ssh-key 0.7.0 implements signature 3, so this lifts
+      # with the same ssh-agent-lib migration as the sha1 rule above.
+      - dependency-name: "signature"
+        versions: [">=3"]
       # webauthn-authenticator-rs 0.6 turned WebauthnAuthenticator from a
       # struct into a trait — crates/vaultwarden/src/webauthn.rs is written
       # against the 0.5 API (exact-pinned =0.5.5 in the workspace manifest).
