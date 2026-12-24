@@ -443,7 +443,7 @@ fn run_env_file_over_cap_is_exit_2() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("over.env");
     let mut body = b"A=".to_vec();
-    body.extend(std::iter::repeat(b'x').take(CAP));
+    body.extend(std::iter::repeat_n(b'x', CAP));
     body.push(b'\n');
     assert!(body.len() > CAP);
     fs::write(&path, &body).unwrap();
@@ -644,7 +644,7 @@ fn run_env_file_fifo_over_cap_is_exit_2() {
         use std::io::Write as _;
         if let Ok(mut writer) = fs::OpenOptions::new().write(true).open(&writer_path) {
             let mut body = b"A=".to_vec();
-            body.extend(std::iter::repeat(b'y').take(CAP - 1));
+            body.extend(std::iter::repeat_n(b'y', CAP - 1));
             assert_eq!(body.len(), CAP + 1);
             let _ = writer.write_all(&body);
         }
