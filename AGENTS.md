@@ -41,8 +41,9 @@ archive, never by hand-editing.
 - Conventional commits, scoped, **em-dash payload**: `feat(cli): fidoh
   passthrough — product binaries can build the fidoh backend`. A hook
   enforces the format.
-- MSRV: 1.75 (`rust-version` in the workspace Cargo.toml — keep this line
-  and that field in sync when it changes).
+- Toolchain: stable Rust only. No minimum version is promised and the
+  manifests carry no `rust-version`; CI builds on current stable, so code is
+  not held back for an older toolchain.
 - CLI crate must NEVER name fidoh types (backend-neutral seam): zero
   `fidoh` references in `crates/cli/` outside doc comments that say so.
 - `crates/vaultwarden` does NO interactive I/O — PIN/secret acquisition is a

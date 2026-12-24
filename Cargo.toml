@@ -5,7 +5,6 @@ members = ["crates/core", "crates/cli", "crates/vaultwarden"]
 [workspace.package]
 version = "0.5.1"
 edition = "2021"
-rust-version = "1.75"
 license = "Apache-2.0"
 repository = "https://github.com/donicrosby/cryptile"
 
