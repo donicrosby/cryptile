@@ -35,7 +35,7 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rpassword = "7"
+rpassword = "8"
 wiremock = "0.6"
 # CTAP2 client (USB+NFC hardware keys). MPL-2.0, pre-1.0 -> exact pin per
 # dependency policy; see deny.toml rationale. Off by default (webauthn feature).
